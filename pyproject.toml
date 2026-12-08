@@ -1,0 +1,14 @@
+[project]
+name = "autonomous-revenue-intelligence"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = []
+
+[project.scripts]
+autonomous-revenue-intelligence = "autonomous_revenue_intelligence:main"
+
+[build-system]
+requires = ["uv_build>=0.12.19,<0.13.0"]
+build-backend = "uv_build"
