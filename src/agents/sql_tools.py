@@ -39,10 +39,19 @@ def run_safe_select(sql_query: str, params: dict | None = None, max_rows: int = 
     if "evaluation" in cleaned.lower() and "eval_leakage_ground_truth" in cleaned.lower():
         raise PermissionError("Access to evaluation schema is restricted.")
 
+    limit = int(max_rows)
+    if re.match(r"^SELECT\b", cleaned, re.IGNORECASE):
+        if re.match(r"^SELECT\s+(DISTINCT|TOP\b)", cleaned, re.IGNORECASE):
+            inner_sql = cleaned
+        else:
+            inner_sql = re.sub(r"^SELECT\b", f"SELECT TOP ({limit})", cleaned, count=1, flags=re.IGNORECASE)
+        final_sql = f"SELECT * FROM ({inner_sql}) AS safe_subquery"
+    else:
+        final_sql = f"SELECT TOP ({limit}) * FROM ({cleaned}) AS safe_subquery"
+
     engine = get_readonly_engine()
-    wrapped_sql = f"SELECT TOP ({int(max_rows)}) * FROM ({cleaned}) AS safe_subquery"
     with engine.connect() as conn:
-        df = pd.read_sql(text(wrapped_sql), conn, params=params or {})
+        df = pd.read_sql(text(final_sql), conn, params=params or {})
     return df.to_dict(orient="records")
 
 
