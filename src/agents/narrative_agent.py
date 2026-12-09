@@ -1,13 +1,12 @@
-
 import json
 import logging
 import os
 import re
-
+import time
 from decimal import Decimal, InvalidOperation
 from typing import Any, Mapping
 
-from openai import OpenAI
+from openai import OpenAI, RateLimitError
 
 
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
@@ -97,6 +96,9 @@ def synthesize_grounded_narrative(
 
     fallback = _build_fallback(report)
 
+    if os.getenv("DISABLE_NARRATIVE_LLM", "").strip().lower() in {"1", "true", "yes"}:
+        return fallback
+
     api_key = os.getenv("GROQ_API_KEY", "").strip()
 
     if not api_key or api_key.startswith("CHANGE_ME"):
@@ -140,24 +142,36 @@ Return only the narrative. Do not include headings or explanations.
             max_retries=1,
         )
 
-        response = client.chat.completions.create(
-            model=model,
-            temperature=0.0,
-            max_tokens=512,
-            messages=[
-                {
-                    "role": "system",
-                    "content": system_prompt,
-                },
-                {
-                    "role": "user",
-                    "content": (
-                        "Summarize the following investigation report:\n"
-                        f"<report_json>\n{report_json}\n</report_json>"
-                    ),
-                },
-            ],
-        )
+        max_retries = 3
+        response = None
+        for attempt in range(max_retries):
+            try:
+                response = client.chat.completions.create(
+                    model=model,
+                    temperature=0.0,
+                    max_tokens=512,
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": system_prompt,
+                        },
+                        {
+                            "role": "user",
+                            "content": (
+                                "Summarize the following investigation report:\n"
+                                f"<report_json>\n{report_json}\n</report_json>"
+                            ),
+                        },
+                    ],
+                )
+                break
+            except RateLimitError:
+                if attempt == max_retries - 1:
+                    logger.warning(
+                        "Groq rate limit (429) persisted after retries. Using deterministic fallback."
+                    )
+                    return fallback
+                time.sleep(2.0 * (attempt + 1))
 
         candidate = (
             response.choices[0].message.content or ""
@@ -183,3 +197,4 @@ Return only the narrative. Do not include headings or explanations.
             "Narrative generation failed. Using deterministic fallback."
         )
         return fallback
+    
