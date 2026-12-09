@@ -1,8 +1,13 @@
 import os
 import requests
 import streamlit as st
+from dotenv import load_dotenv
+
+load_dotenv()
 
 API_BASE_URL = os.getenv("API_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
+API_KEY = os.getenv("API_KEY", "").strip()
+HEADERS = {"X-API-Key": API_KEY} if API_KEY else {}
 
 st.set_page_config(page_title="Autonomous Revenue Intelligence", layout="wide")
 st.title("Autonomous Revenue Intelligence")
@@ -10,7 +15,7 @@ st.caption("Deterministic SQL + ML anomaly detection with grounded investigation
 
 
 try:
-    summary_res = requests.get(f"{API_BASE_URL}/leaks/summary", timeout=10)
+    summary_res = requests.get(f"{API_BASE_URL}/leaks/summary", headers=HEADERS, timeout=10)
     summary_res.raise_for_status()
     summary = summary_res.json()
 
@@ -54,6 +59,7 @@ if st.button("Run Investigation", type="primary"):
                 "account_id": int(account_id),
                 "billing_month_start": billing_month_start.strip(),
             },
+            headers=HEADERS,
             timeout=30,
         )
         res.raise_for_status()
