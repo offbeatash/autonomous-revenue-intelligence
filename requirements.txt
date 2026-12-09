@@ -6,3 +6,4 @@ python-dotenv>=1.0.1
 fastapi>=0.115.0
 uvicorn>=0.32.0
 scikit-learn
+pytest>=8.0.0
