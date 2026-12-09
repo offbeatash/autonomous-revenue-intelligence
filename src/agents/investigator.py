@@ -1,6 +1,8 @@
 import json
 import os
 from src.agents.sql_tools import get_account_billing_evidence
+from src.agents.narrative_agent import synthesize_grounded_narrative
+from src.agents.sql_tools import get_account_billing_evidence
 
 
 def build_deterministic_report(leak_type: str, account_id: int, billing_month_start: str) -> dict:
@@ -60,7 +62,7 @@ def build_deterministic_report(leak_type: str, account_id: int, billing_month_st
             )
             estimated_exposure += ramt
 
-    return {
+    report = {
         "leak_type": leak_type,
         "account_id": account_id,
         "company_name": acct.get("company_name"),
@@ -74,6 +76,8 @@ def build_deterministic_report(leak_type: str, account_id: int, billing_month_st
             "usage_days": usage.get("usage_days", 0),
         },
     }
+    report["executive_summary"] = synthesize_grounded_narrative(report)
+    return report
 
 
 if __name__ == "__main__":

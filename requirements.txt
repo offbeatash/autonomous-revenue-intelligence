@@ -7,3 +7,6 @@ fastapi>=0.115.0
 uvicorn>=0.32.0
 scikit-learn
 pytest>=8.0.0
+openai>=1.50.0
+streamlit>=1.38.0
+requests>=2.32.0
