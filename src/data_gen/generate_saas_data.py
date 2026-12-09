@@ -34,7 +34,25 @@ def get_engine():
     return create_engine(conn_str, fast_executemany=True)
 
 
+def _assert_safe_reset_target() -> None:
+    host = os.getenv("MSSQL_HOST", "localhost").strip().lower()
+    db_name = os.getenv("MSSQL_DB", "").strip().lower()
+    allow_non_local = os.getenv("ALLOW_NON_LOCAL_RESET", "").strip() == "1"
+
+    if host not in {"localhost", "127.0.0.1", "::1"} and not allow_non_local:
+        raise RuntimeError(
+            f"Refusing to delete rows on non-local host '{host}'. "
+            "Set ALLOW_NON_LOCAL_RESET=1 if you really mean to run this there."
+        )
+    if "prod" in db_name and not allow_non_local:
+        raise RuntimeError(
+            f"Refusing to delete rows on database '{db_name}'. "
+            "Set ALLOW_NON_LOCAL_RESET=1 if you really mean to run this there."
+        )
+
+
 def reset_tables(conn):
+    _assert_safe_reset_target()
     tables = [
         "evaluation.eval_leakage_ground_truth",
         "dbo.refunds",
@@ -47,16 +65,7 @@ def reset_tables(conn):
     ]
     for tbl in tables:
         conn.execute(text(f"DELETE FROM {tbl};"))
-    for tbl in [
-        "evaluation.eval_leakage_ground_truth",
-        "dbo.refunds",
-        "dbo.payments",
-        "dbo.invoices",
-        "dbo.usage_events",
-        "dbo.subscriptions",
-        "dbo.accounts",
-        "dbo.plans",
-    ]:
+    for tbl in tables:
         conn.execute(text(f"DBCC CHECKIDENT ('{tbl}', RESEED, 0);"))
 
 
@@ -494,3 +503,4 @@ if __name__ == "__main__":
         seed_accounts_and_subscriptions(conn, plans_map, num_accounts=120)
         generate_usage_billing_and_leaks(conn)
         print_summary(conn)
+        
