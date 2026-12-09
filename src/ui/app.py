@@ -43,6 +43,7 @@ with col3:
     leak_type = st.selectbox(
         "Leak Type",
         [
+            "all",
             "underbilling_overage",
             "expired_discount_applied",
             "duplicate_invoice_charge",

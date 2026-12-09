@@ -8,6 +8,14 @@ from src.agents.sql_tools import run_safe_select
 
 app = FastAPI(title="Autonomous Revenue Intelligence API", version="0.1.0")
 
+VALID_LEAK_TYPES = {
+    "all",
+    "underbilling_overage",
+    "expired_discount_applied",
+    "duplicate_invoice_charge",
+    "anomalous_refund_spike",
+}
+
 
 def require_api_key(x_api_key: str | None = Header(default=None, alias="X-API-Key")) -> None:
     expected_key = os.getenv("API_KEY", "").strip()
@@ -54,21 +62,21 @@ def leaks_summary():
         "SELECT COUNT(*) AS cnt, COALESCE(SUM(duplicate_charge_amount), 0) AS est_inr "
         "FROM dbo.vw_duplicate_invoice_leaks"
     )
+    anom_refund = run_safe_select(
+        "SELECT COUNT(*) AS cnt, COALESCE(SUM(refund_amount), 0) AS est_inr "
+        "FROM dbo.refunds WHERE status IN ('approved', 'processed')"
+    )
     return {
         "underbilling_overage": underbill[0],
         "expired_discount_applied": exp_disc[0],
         "duplicate_invoice_charge": dup_inv[0],
+        "anomalous_refund_spike": anom_refund[0],
     }
 
 
 @app.post("/investigate", dependencies=[Depends(require_api_key)])
 def investigate(req: InvestigationRequest):
-    if req.leak_type not in {
-        "underbilling_overage",
-        "expired_discount_applied",
-        "duplicate_invoice_charge",
-        "anomalous_refund_spike",
-    }:
+    if req.leak_type not in VALID_LEAK_TYPES:
         raise HTTPException(status_code=400, detail="Unsupported leak_type")
     authorize_account_access(req.account_id)
     return build_deterministic_report(
