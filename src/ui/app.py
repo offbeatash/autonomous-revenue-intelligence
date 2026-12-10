@@ -34,67 +34,89 @@ except Exception as exc:
 
 st.divider()
 
-st.subheader("Out-of-Sample ML Refund Anomalies")
-try:
-    ml_res = requests.get(f"{API_BASE_URL}/ml/anomalies", params={"limit": 20}, headers=HEADERS, timeout=15)
-    ml_res.raise_for_status()
-    ml_data = ml_res.json()
-    st.caption(
-        f"Flagged {ml_data.get('flagged_count', 0)} account-months out of {ml_data.get('total_scored_rows', 0)} scored rows"
-    )
-    if ml_data.get("anomalies"):
-        st.dataframe(ml_data["anomalies"], use_container_width=True)
-except Exception as exc:
-    st.info(f"ML anomaly feed unavailable: {exc}")
+tab_ml, tab_recon, tab_investigate = st.tabs(
+    ["ML Anomalies", "Payment Reconciliation", "Account Investigation"]
+)
 
-st.divider()
-
-st.subheader("Investigate Account Billing Period")
-col1, col2, col3 = st.columns(3)
-with col1:
-    account_id = st.number_input("Account ID", min_value=1, max_value=500, value=14, step=1)
-with col2:
-    billing_month_start = st.text_input("Billing Month Start (YYYY-MM-DD)", value="2026-07-01")
-with col3:
-    leak_type = st.selectbox(
-        "Leak Type",
-        [
-            "all",
-            "underbilling_overage",
-            "expired_discount_applied",
-            "duplicate_invoice_charge",
-            "anomalous_refund_spike",
-        ],
-    )
-
-if st.button("Run Investigation", type="primary"):
+with tab_ml:
     try:
-        res = requests.post(
-            f"{API_BASE_URL}/investigate",
-            json={
-                "leak_type": leak_type,
-                "account_id": int(account_id),
-                "billing_month_start": billing_month_start.strip(),
-            },
-            headers=HEADERS,
-            timeout=30,
+        ml_res = requests.get(f"{API_BASE_URL}/ml/anomalies", params={"limit": 25}, headers=HEADERS, timeout=15)
+        ml_res.raise_for_status()
+        ml_data = ml_res.json()
+        st.caption(
+            f"Flagged {ml_data.get('flagged_count', 0)} account-months out of {ml_data.get('total_scored_rows', 0)} scored rows"
         )
-        res.raise_for_status()
-        report = res.json()
-
-        st.metric("Estimated Exposure", f"INR {float(report.get('estimated_exposure_inr', 0)):,.2f}")
-        if report.get("exposure_breakdown_inr"):
-            st.markdown("**Exposure Breakdown by Leak Type (INR)**")
-            st.json(report["exposure_breakdown_inr"])
-        if report.get("executive_summary"):
-            st.info(report["executive_summary"])
-
-        st.markdown("**Evidence Findings**")
-        for item in report.get("evidence_findings", []):
-            st.write(f"- {item}")
-
-        with st.expander("Raw Investigation JSON"):
-            st.json(report)
+        if ml_data.get("anomalies"):
+            st.dataframe(ml_data["anomalies"], use_container_width=True)
     except Exception as exc:
-        st.error(f"Investigation failed: {exc}")
-        
+        st.info(f"ML anomaly feed unavailable: {exc}")
+
+with tab_recon:
+    try:
+        rec_res = requests.get(
+            f"{API_BASE_URL}/reconciliation",
+            params={"only_discrepancies": True, "limit": 50},
+            headers=HEADERS,
+            timeout=15,
+        )
+        rec_res.raise_for_status()
+        rec_data = rec_res.json()
+        st.caption(f"Invoices with payment/refund discrepancies: {rec_data.get('count', 0)}")
+        if rec_data.get("items"):
+            st.dataframe(rec_data["items"], use_container_width=True)
+        else:
+            st.success("All non-void invoices are reconciled.")
+    except Exception as exc:
+        st.info(f"Reconciliation feed unavailable: {exc}")
+
+with tab_investigate:
+    col1, col2, col3 = st.columns(3)
+    with col1:
+        account_id = st.number_input("Account ID", min_value=1, max_value=500, value=14, step=1)
+    with col2:
+        billing_month_start = st.text_input("Billing Month Start (YYYY-MM-01)", value="2026-07-01")
+    with col3:
+        leak_type = st.selectbox(
+            "Leak Type",
+            [
+                "all",
+                "underbilling_overage",
+                "expired_discount_applied",
+                "duplicate_invoice_charge",
+                "anomalous_refund_spike",
+            ],
+        )
+
+    if st.button("Run Investigation", type="primary"):
+        try:
+            res = requests.post(
+                f"{API_BASE_URL}/investigate",
+                json={
+                    "leak_type": leak_type,
+                    "account_id": int(account_id),
+                    "billing_month_start": billing_month_start.strip(),
+                },
+                headers=HEADERS,
+                timeout=30,
+            )
+            res.raise_for_status()
+            report = res.json()
+
+            st.metric(
+                f"Estimated Exposure ({report.get('currency_code', 'INR')})",
+                f"{float(report.get('estimated_exposure_inr', 0)):,.2f}",
+            )
+            if report.get("reconciliation"):
+                st.markdown("**Period Payment Reconciliation**")
+                st.json(report["reconciliation"])
+            if report.get("executive_summary"):
+                st.info(report["executive_summary"])
+
+            st.markdown("**Evidence Findings**")
+            for item in report.get("evidence_findings", []):
+                st.write(f"- {item}")
+
+            with st.expander("Raw Investigation JSON"):
+                st.json(report)
+        except Exception as exc:
+            st.error(f"Investigation failed: {exc}")

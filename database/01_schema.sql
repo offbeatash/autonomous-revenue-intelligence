@@ -1,7 +1,7 @@
 /*
 ============================================================
 DATABASE: MSSQL
-VERSION: 1.0
+VERSION: 1.1
 
 OPERATIONAL TABLES:
 1. accounts
@@ -9,11 +9,13 @@ OPERATIONAL TABLES:
 3. subscriptions
 4. usage_events
 5. invoices
-6. payments
-7. refunds
+6. invoice_lines
+7. payments
+8. refunds
+9. leakage_alerts
 
 EVALUATION TABLE:
-8. evaluation.eval_leakage_ground_truth
+10. evaluation.eval_leakage_ground_truth
 ============================================================
 */
 
@@ -159,6 +161,9 @@ CREATE TABLE dbo.subscriptions
 
     overage_rate_per_1k DECIMAL(19,4) NOT NULL,
 
+    tax_rate DECIMAL(6,4) NOT NULL
+        CONSTRAINT DF_subscriptions_tax_rate DEFAULT 0.1800,
+
     currency_code CHAR(3) NOT NULL DEFAULT 'INR',
 
     created_at DATETIME2(0) NOT NULL
@@ -198,7 +203,10 @@ CREATE TABLE dbo.subscriptions
             AND extra_seat_price >= 0
             AND included_api_calls >= 0
             AND overage_rate_per_1k >= 0
-        )
+        ),
+
+    CONSTRAINT CK_subscriptions_tax_rate
+        CHECK (tax_rate >= 0 AND tax_rate <= 1)
 );
 GO
 
@@ -269,19 +277,18 @@ CREATE TABLE dbo.invoices
 
     billing_period_end DATE NOT NULL,
 
-    -- Actual billed quantities (historical snapshot)
-
     billed_seats INT NOT NULL DEFAULT 0,
 
     billed_api_calls BIGINT NOT NULL DEFAULT 0,
-
-    -- Actual billed amounts
 
     base_amount DECIMAL(19,4) NOT NULL,
 
     overage_amount DECIMAL(19,4) NOT NULL DEFAULT 0,
 
     discount_amount DECIMAL(19,4) NOT NULL DEFAULT 0,
+
+    tax_rate DECIMAL(6,4) NOT NULL
+        CONSTRAINT DF_invoices_tax_rate DEFAULT 0.1800,
 
     tax_amount DECIMAL(19,4) NOT NULL DEFAULT 0,
 
@@ -330,6 +337,9 @@ CREATE TABLE dbo.invoices
             AND (base_amount + overage_amount + tax_amount >= discount_amount)
         ),
 
+    CONSTRAINT CK_invoice_tax_rate
+        CHECK (tax_rate >= 0 AND tax_rate <= 1),
+
     CONSTRAINT CK_invoice_status
         CHECK (status IN
         ('draft', 'open', 'partially_paid', 'paid',
@@ -338,7 +348,44 @@ CREATE TABLE dbo.invoices
 GO
 
 
--- 8. PAYMENTS
+-- 8. INVOICE LINES
+-- Line-item billing breakdown for historical pricing audit
+
+CREATE TABLE dbo.invoice_lines
+(
+    line_id BIGINT IDENTITY(1,1) PRIMARY KEY,
+
+    invoice_id BIGINT NOT NULL,
+
+    account_id INT NOT NULL,
+
+    line_type VARCHAR(30) NOT NULL,
+
+    description VARCHAR(250) NOT NULL,
+
+    quantity DECIMAL(19,4) NOT NULL DEFAULT 1,
+
+    unit_price DECIMAL(19,4) NOT NULL,
+
+    line_amount DECIMAL(19,4) NOT NULL,
+
+    currency_code CHAR(3) NOT NULL DEFAULT 'INR',
+
+    created_at DATETIME2(0) NOT NULL
+        DEFAULT SYSUTCDATETIME(),
+
+    CONSTRAINT FK_invoice_lines_invoices
+        FOREIGN KEY (invoice_id, account_id)
+        REFERENCES dbo.invoices(invoice_id, account_id),
+
+    CONSTRAINT CK_invoice_lines_type
+        CHECK (line_type IN
+        ('base_subscription', 'seat_overage', 'api_overage', 'discount'))
+);
+GO
+
+
+-- 9. PAYMENTS
 -- Actual money received against invoices
 -- Supports partial payments and payment retries.
 
@@ -387,7 +434,7 @@ CREATE TABLE dbo.payments
 GO
 
 
--- 9. REFUNDS
+-- 10. REFUNDS
 -- Customer refunds against original payments
 
 CREATE TABLE dbo.refunds
@@ -429,7 +476,55 @@ CREATE TABLE dbo.refunds
 GO
 
 
--- 10. EVALUATION GROUND TRUTH
+-- 11. LEAKAGE ALERTS
+-- Operational alert queue, status lifecycle, and audit provenance
+
+CREATE TABLE dbo.leakage_alerts
+(
+    alert_id BIGINT IDENTITY(1,1) PRIMARY KEY,
+
+    scenario_key VARCHAR(150) NOT NULL UNIQUE,
+
+    leak_type VARCHAR(100) NOT NULL,
+
+    account_id INT NOT NULL,
+
+    billing_month_start DATE NOT NULL,
+
+    detection_source VARCHAR(50) NOT NULL,
+
+    model_version VARCHAR(50) NULL,
+
+    anomaly_score FLOAT NULL,
+
+    estimated_exposure DECIMAL(19,4) NOT NULL DEFAULT 0,
+
+    currency_code CHAR(3) NOT NULL DEFAULT 'INR',
+
+    status VARCHAR(30) NOT NULL DEFAULT 'open',
+
+    assigned_to VARCHAR(150) NULL,
+
+    resolution_notes VARCHAR(1000) NULL,
+
+    detected_at DATETIME2(0) NOT NULL
+        DEFAULT SYSUTCDATETIME(),
+
+    updated_at DATETIME2(0) NOT NULL
+        DEFAULT SYSUTCDATETIME(),
+
+    CONSTRAINT FK_leakage_alerts_accounts
+        FOREIGN KEY (account_id)
+        REFERENCES dbo.accounts(account_id),
+
+    CONSTRAINT CK_leakage_alerts_status
+        CHECK (status IN
+        ('open', 'acknowledged', 'resolved', 'false_positive'))
+);
+GO
+
+
+-- 12. EVALUATION GROUND TRUTH
 -- FOR BENCHMARKING ONLY.
 
 CREATE TABLE evaluation.eval_leakage_ground_truth
@@ -478,7 +573,7 @@ CREATE TABLE evaluation.eval_leakage_ground_truth
 GO
 
 
--- 11. INDEXES
+-- 13. INDEXES
 -- Improve frequently used lookup and join operations.
 
 -- Account lookups
@@ -506,6 +601,11 @@ CREATE INDEX IX_invoices_status_due_date
 ON dbo.invoices(status, due_date);
 GO
 
+-- Invoice lines lookup
+CREATE INDEX IX_invoice_lines_invoice
+ON dbo.invoice_lines(invoice_id);
+GO
+
 -- Payment analysis
 CREATE INDEX IX_payments_invoice_status
 ON dbo.payments(invoice_id, status)
@@ -518,6 +618,11 @@ ON dbo.refunds(payment_id, status)
 INCLUDE (refund_amount, refunded_at);
 GO
 
+-- Leakage alerts triage
+CREATE INDEX IX_leakage_alerts_status_month
+ON dbo.leakage_alerts(status, billing_month_start);
+GO
+
 -- Ground truth evaluation
 CREATE INDEX IX_ground_truth_account
 ON evaluation.eval_leakage_ground_truth(account_id);
@@ -528,7 +633,7 @@ ON evaluation.eval_leakage_ground_truth(evaluation_split, leak_type);
 GO
 
 
--- 12. BASIC SCHEMA VERIFICATION
+-- 14. BASIC SCHEMA VERIFICATION
 
 SELECT
     TABLE_SCHEMA,

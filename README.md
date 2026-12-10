@@ -158,7 +158,7 @@ pytest -q
 * [x] **Phase 1:** MSSQL schema, indexes, `agent_readonly` security, and deterministic data/leak generator
 * [x] **Phase 2:** Deterministic SQL audit views & Isolation Forest anomaly detection
 * [x] **Phase 3:** Read-only SQL guardrails, evidence-backed investigator, FastAPI endpoints, evaluation harness, and `pytest` unit tests
-* [ ] **Phase 4:** Optional LLM narrative synthesis (strictly grounded in deterministic findings) & `#BuildInPublic` walkthrough
+* [x ] **Phase 4:** LLM narrative synthesis (strictly grounded in deterministic findings) & `#BuildInPublic` walkthrough
 
 ```
 
