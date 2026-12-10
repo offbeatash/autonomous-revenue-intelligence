@@ -3,9 +3,10 @@ from datetime import date
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
 import os
+from sqlalchemy import text
 
 from src.agents.narrative_agent import synthesize_grounded_narrative_with_meta
-from src.agents.sql_tools import get_account_billing_evidence
+from src.agents.sql_tools import get_account_billing_evidence, get_engine_cached
 
 SINGLE_LEAK_TYPES = (
     "underbilling_overage",
@@ -18,6 +19,8 @@ SUPPORTED_LEAK_TYPES = set(SINGLE_LEAK_TYPES) | {"all"}
 CENT = Decimal("0.01")
 FOUR_DP = Decimal("0.0001")
 TOLERANCE = Decimal("0.01")
+ANOMALOUS_REFUND_RATIO_THRESHOLD = Decimal("0.25")
+UNVERIFIED_APPROVERS = {"ops_override_bot", "system_auto", ""}
 
 
 def _to_dec(val: object, default: str = "0") -> Decimal:
@@ -180,6 +183,10 @@ def _evaluate_single_leak_type(
                 exposure += leak_disc
 
     if leak_type == "anomalous_refund_spike":
+        inv_total = sum(
+            (_to_dec(i.get("total_amount")) for i in sorted_invoices),
+            Decimal("0.00"),
+        )
         matched_refunds = [
             ref for ref in refunds if _refund_matches_billing_month(ref, sorted_invoices, billing_month_start)
         ]
@@ -187,13 +194,25 @@ def _evaluate_single_leak_type(
         approved_pending_total = Decimal("0.00")
         for ref in matched_refunds:
             status = str(ref.get("status") or "").lower()
+            approver = str(ref.get("approved_by") or "").strip().lower()
             ramt = _quantize_money(_to_dec(ref.get("refund_amount")))
+            ratio = (ramt / inv_total) if inv_total > Decimal("0") else Decimal("1")
+            is_anomalous = (
+                approver in UNVERIFIED_APPROVERS
+                or ratio >= ANOMALOUS_REFUND_RATIO_THRESHOLD
+            )
             if status == "processed":
-                settled_total += ramt
-                findings.append(
-                    f"Settled refund {ref.get('refund_id')} (status=processed) for {currency} {ramt:.2f} "
-                    f"(approved_by={ref.get('approved_by')}, reason={ref.get('reason')})."
-                )
+                if is_anomalous:
+                    settled_total += ramt
+                    findings.append(
+                        f"Anomalous settled refund {ref.get('refund_id')} (status=processed, ratio={ratio:.2f}) "
+                        f"for {currency} {ramt:.2f} (approved_by={ref.get('approved_by')}, reason={ref.get('reason')})."
+                    )
+                else:
+                    findings.append(
+                        f"Routine refund {ref.get('refund_id')} (status=processed, ratio={ratio:.2f}) "
+                        f"for {currency} {ramt:.2f} (approved_by={ref.get('approved_by')}, reason={ref.get('reason')})."
+                    )
             elif status == "approved":
                 approved_pending_total += ramt
                 findings.append(
@@ -243,7 +262,63 @@ def _reconcile_period_payments(
     }
 
 
-def build_deterministic_report(leak_type: str, account_id: int, billing_month_start: str) -> dict:
+def record_investigation_audit(report: dict, investigated_by: str = "system") -> None:
+    """Append an immutable investigation snapshot to dbo.investigation_audit_log."""
+    engine = get_engine_cached(role="readonly")
+    prov = report.get("narrative_provenance") or {}
+    payload_json = json.dumps(report, default=str)
+    with engine.begin() as conn:
+        conn.execute(
+            text("""
+                INSERT INTO dbo.investigation_audit_log (
+                    account_id,
+                    billing_month_start,
+                    leak_type,
+                    estimated_exposure,
+                    currency_code,
+                    usage_complete,
+                    evidence_count,
+                    narrative_grounded,
+                    narrative_fallback_used,
+                    report_payload_json,
+                    investigated_by
+                ) VALUES (
+                    :account_id,
+                    :billing_month_start,
+                    :leak_type,
+                    :estimated_exposure,
+                    :currency_code,
+                    :usage_complete,
+                    :evidence_count,
+                    :narrative_grounded,
+                    :narrative_fallback_used,
+                    :report_payload_json,
+                    :investigated_by
+                )
+            """),
+            {
+                "account_id": int(report["account_id"]),
+                "billing_month_start": str(report["billing_month_start"])[:10],
+                "leak_type": str(report["leak_type"]),
+                "estimated_exposure": Decimal(str(report.get("estimated_exposure", 0))),
+                "currency_code": str(report.get("currency_code") or "INR"),
+                "usage_complete": 1 if report.get("usage_complete", True) else 0,
+                "evidence_count": len(report.get("evidence_findings") or []),
+                "narrative_grounded": 1 if prov.get("grounded", True) else 0,
+                "narrative_fallback_used": 1 if prov.get("fallback_used", False) else 0,
+                "report_payload_json": payload_json,
+                "investigated_by": investigated_by[:150],
+            },
+        )
+
+
+def build_deterministic_report(
+    leak_type: str,
+    account_id: int,
+    billing_month_start: str,
+    persist_audit: bool = False,
+    investigated_by: str = "system",
+) -> dict:
     if leak_type not in SUPPORTED_LEAK_TYPES:
         raise ValueError(f"Unsupported leak_type: {leak_type}")
 
@@ -330,6 +405,10 @@ def build_deterministic_report(leak_type: str, account_id: int, billing_month_st
         "fallback_used": narrative_meta["fallback_used"],
         "reason": narrative_meta["reason"],
     }
+
+    if persist_audit:
+        record_investigation_audit(report, investigated_by=investigated_by)
+
     return report
 
 

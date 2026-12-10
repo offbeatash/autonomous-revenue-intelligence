@@ -57,9 +57,13 @@ def _assert_safe_reset_target() -> None:
 
 def reset_tables(conn):
     _assert_safe_reset_target()
-    # Child-to-parent order respects foreign keys across operational and evaluation tables.
+    # Child-to-parent order respects foreign keys across operational, audit, and evaluation tables.
     tables = [
         "evaluation.eval_leakage_ground_truth",
+        "dbo.ml_anomaly_scores",
+        "dbo.investigation_audit_log",
+        "dbo.leakage_alert_history",
+        "dbo.leakage_alerts",
         "dbo.refunds",
         "dbo.payments",
         "dbo.invoice_lines",
@@ -489,6 +493,30 @@ def generate_usage_billing_and_leaks(conn):
                         "evaluation_split": split,
                     }
                 )
+            elif random.random() < 0.04:
+                normal_ratio = Decimal(str(round(random.uniform(0.05, 0.18), 2)))
+                normal_refund_amt = quantize_money(total_amt * normal_ratio)
+                conn.execute(
+                    text("""
+                        INSERT INTO dbo.refunds (
+                            payment_id, invoice_id, account_id, refund_amount,
+                            reason, approved_by, status, idempotency_key, requested_at, refunded_at
+                        ) VALUES (
+                            :pid, :iid, :aid, :ramt,
+                            'Prorated seat downgrade credit - verified ticket',
+                            'billing_support_lead', 'processed', :idem, :req, :ref
+                        )
+                    """),
+                    {
+                        "pid": pay_id,
+                        "iid": inv_id,
+                        "aid": aid,
+                        "ramt": normal_refund_amt,
+                        "idem": f"ref_norm_{inv_num}_1",
+                        "req": issued_dt + timedelta(days=4),
+                        "ref": issued_dt + timedelta(days=5),
+                    },
+                )
 
     raw_conn = conn.connection
     cursor = raw_conn.cursor()
@@ -531,7 +559,10 @@ def print_summary(conn):
         "dbo.invoice_lines",
         "dbo.payments",
         "dbo.refunds",
+        "dbo.ml_anomaly_scores",
         "dbo.leakage_alerts",
+        "dbo.leakage_alert_history",
+        "dbo.investigation_audit_log",
         "evaluation.eval_leakage_ground_truth",
     ]:
         exists = conn.execute(text("SELECT OBJECT_ID(:t)"), {"t": tbl}).scalar()

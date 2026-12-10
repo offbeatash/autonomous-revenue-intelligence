@@ -1,5 +1,5 @@
-
 import os
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from fastapi.testclient import TestClient
@@ -10,7 +10,10 @@ from src.agents.investigator import build_deterministic_report
 from src.agents.narrative_agent import synthesize_grounded_narrative
 from src.agents.sql_tools import _execute_parameterized_select
 from src.api.main import app
-from src.detection.anomaly_detector import score_ml_features
+from src.detection.anomaly_detector import (
+    score_ml_features,
+    train_and_save_model_artifact,
+)
 
 
 def test_run_safe_select_blocks_write_multi_statement_and_eval_schema():
@@ -79,7 +82,6 @@ def test_build_deterministic_report_uses_dynamic_tax_and_reconciliation():
             billing_month_start="2026-07-01",
         )
 
-    # (2 * 100 + 20 * 10) * 1.10 = 440.0
     assert report["currency_code"] == "USD"
     assert report["estimated_exposure"] == 440.0
     assert "estimated_exposure_inr" not in report
@@ -149,34 +151,44 @@ def test_api_validation_and_auth(monkeypatch):
     assert bad_date.status_code in (400, 422)
 
 
-def test_score_ml_features_out_of_sample():
+def test_score_ml_features_out_of_sample_and_artifact_persistence(tmp_path: Path):
     rows = []
+    for acct_id in range(1, 15):
+        for m in range(1, 10):
+            is_normal_refund = acct_id == 2 and m == 3
+            is_spike = acct_id == 1 and m == 9
+            refund_amt = 13000.0 if is_spike else (1500.0 if is_normal_refund else 0.0)
+            rows.append(
+                {
+                    "account_id": acct_id,
+                    "segment": "SMB",
+                    "billing_month": f"2026-{m:02d}-01",
+                    "currency_code": "INR",
+                    "usage_complete": True,
+                    "invoice_count": 1,
+                    "gross_billed_amount": 15000.0,
+                    "refund_count": 1 if refund_amt > 0 else 0,
+                    "total_refund_amount": refund_amt,
+                    "refund_to_billing_ratio": round(refund_amt / 15000.0, 4),
+                }
+            )
 
-    for m in range(1, 10):
-        rows.append(
-            {
-                "account_id": 1,
-                "segment": "SMB",
-                "billing_month": f"2026-{m:02d}-01",
-                "currency_code": "INR",
-                "usage_complete": True,
-                "invoice_count": 1,
-                "gross_billed_amount": 15000.0,
-                "refund_count": 1 if m == 9 else 0,
-                "total_refund_amount": 13000.0 if m == 9 else 0.0,
-                "refund_to_billing_ratio": 0.8667 if m == 9 else 0.0,
-            }
-        )
+    df = pd.DataFrame(rows)
+    artifact_file = tmp_path / "iforest_test.joblib"
+    artifact = train_and_save_model_artifact(df, artifact_path=artifact_file)
+    assert artifact_file.exists()
+    assert artifact["model_version"] == "iforest-v2"
 
-    scored = score_ml_features(pd.DataFrame(rows))
-
-    assert bool(scored.iloc[-1]["is_ml_anomaly"]) is True
+    scored = score_ml_features(df, artifact_path=artifact_file)
+    spike_row = scored[(scored["account_id"] == 1) & (scored["billing_month"] == "2026-09-01")].iloc[0]
+    assert bool(spike_row["is_ml_anomaly"]) is True
 
 
 @pytest.mark.skipif(not os.getenv("MSSQL_AGENT_PASSWORD"), reason="Live DB credentials not configured")
 def test_live_db_agent_readonly_cannot_read_evaluation():
     with pytest.raises(Exception):
         _execute_parameterized_select("SELECT COUNT(*) AS c FROM evaluation.eval_leakage_ground_truth")
+
 
 def test_fail_closed_tenant_auth_on_summary_and_investigate(monkeypatch):
     monkeypatch.setenv("API_KEY", "unit-test-secret")
@@ -195,6 +207,7 @@ def test_fail_closed_tenant_auth_on_summary_and_investigate(monkeypatch):
     )
 
     monkeypatch.setenv("ALLOWED_ACCOUNT_IDS", "1, 5")
+    monkeypatch.setenv("PERSIST_INVESTIGATION_AUDIT", "0")
     with patch("src.api.main.build_deterministic_report", return_value={"leak_type": "all", "account_id": 1}):
         allowed_resp = client.post(
             "/investigate",
@@ -202,3 +215,28 @@ def test_fail_closed_tenant_auth_on_summary_and_investigate(monkeypatch):
             json={"leak_type": "all", "account_id": 1, "billing_month_start": "2026-07-01"},
         )
         assert allowed_resp.status_code == 200
+
+
+def test_patch_alert_writes_immutable_history(monkeypatch):
+    monkeypatch.setenv("API_KEY", "unit-test-secret")
+    monkeypatch.setenv("ALLOWED_ACCOUNT_IDS", "14")
+    client = TestClient(app)
+
+    mock_conn = MagicMock()
+    mock_conn.execute.return_value.rowcount = 1
+    mock_engine = MagicMock()
+    mock_engine.begin.return_value.__enter__.return_value = mock_conn
+
+    with (
+        patch("src.api.main.fetch_alert_by_id", return_value={"alert_id": 7, "account_id": 14, "status": "open"}),
+        patch("src.api.main.get_engine_cached", return_value=mock_engine),
+    ):
+        resp = client.patch(
+            "/alerts/7",
+            headers={"X-API-Key": "unit-test-secret"},
+            json={"status": "acknowledged", "assigned_to": "revops_lead", "resolution_notes": "Reviewing invoice"},
+        )
+
+    assert resp.status_code == 200
+    assert resp.json() == {"alert_id": 7, "previous_status": "open", "status": "acknowledged"}
+    assert mock_conn.execute.call_count == 2  
