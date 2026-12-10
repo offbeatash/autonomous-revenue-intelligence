@@ -1,4 +1,3 @@
-
 import numpy as np
 import pandas as pd
 from dotenv import load_dotenv
@@ -115,6 +114,11 @@ def score_ml_features(
         0.0,
     )
 
+    if "usage_complete" not in df.columns:
+        df["usage_complete"] = True
+    else:
+        df["usage_complete"] = df["usage_complete"].apply(_is_usage_complete)
+
     missing_cols = [col for col in FEATURE_COLS if col not in df.columns]
     if missing_cols:
         raise ValueError(f"Missing required ML feature columns: {missing_cols}")
@@ -139,6 +143,7 @@ def score_ml_features(
     df["score_threshold"] = score_threshold
     df["is_ml_anomaly"] = all_scores >= score_threshold
     return df
+
 
 def sync_alerts_to_db(alerts: list[dict], engine=None) -> int:
     if not alerts:
@@ -178,7 +183,7 @@ def sync_alerts_to_db(alerts: list[dict], engine=None) -> int:
 def run_deterministic_and_ml_detection(
     persist_alerts: bool = False,
 ):
-    engine = get_engine_cached(readonly=False)
+    engine = get_engine_cached(role="admin")
 
     with engine.connect() as conn:
         underbill_df = pd.read_sql(
@@ -243,56 +248,27 @@ def run_deterministic_and_ml_detection(
     print(
         "=== DETERMINISTIC + OUT-OF-SAMPLE ML DETECTION COUNTS ==="
     )
-
-    print(
-        f"Underbilling candidates:      {len(underbill_df)}"
-    )
-
-    print(
-        f"Expired discount candidates:  {len(expired_discount_df)}"
-    )
-
-    print(
-        f"Duplicate invoice candidates: {len(duplicate_invoice_df)}"
-    )
-
-    print(
-        f"Refund anomaly rows:          {len(refund_anomalies)}"
-    )
+    print(f"Underbilling candidates:      {len(underbill_df)}")
+    print(f"Expired discount candidates:  {len(expired_discount_df)}")
+    print(f"Duplicate invoice candidates: {len(duplicate_invoice_df)}")
+    print(f"Refund anomaly rows:          {len(refund_anomalies)}")
 
     alert_records: list[dict] = []
 
-    detected_by_split = {
-        "train": set(),
-        "validation": set(),
-        "test": set(),
-    }
-
-    def register_detection(
-        key: str,
-        month: pd.Timestamp,
-    ) -> None:
-        split = _split_for_month(month)
-        detected_by_split[split].add(key)
+    sql_detected_by_split = {"train": set(), "validation": set(), "test": set()}
+    ml_detected_by_split = {"train": set(), "validation": set(), "test": set()}
+    combined_detected_by_split = {"train": set(), "validation": set(), "test": set()}
 
     for _, row in underbill_df.iterrows():
-        month = pd.Timestamp(
-            row["billing_period_start"]
-        )
-
-        key = (
-            f"UNDERBILL_{int(row['account_id'])}_"
-            f"{month.strftime('%Y%m')}"
-        )
-
-        register_detection(key, month)
+        month = pd.Timestamp(row["billing_period_start"])
+        split = _split_for_month(month)
+        key = f"UNDERBILL_{int(row['account_id'])}_{month.strftime('%Y%m')}"
+        sql_detected_by_split[split].add(key)
+        combined_detected_by_split[split].add(key)
 
         tax_rate = row.get("effective_tax_rate")
-
         if pd.isna(tax_rate):
             tax_rate = 0.18
-
-        currency = row.get("currency_code") or "INR"
 
         alert_records.append(
             {
@@ -304,25 +280,19 @@ def run_deterministic_and_ml_detection(
                 "model_version": "sql-v1",
                 "anomaly_score": None,
                 "estimated_exposure": round(
-                    float(row["underbilled_overage_gap"])
-                    * (1.0 + float(tax_rate)),
+                    float(row["underbilled_overage_gap"]) * (1.0 + float(tax_rate)),
                     2,
                 ),
-                "currency_code": currency,
+                "currency_code": row.get("currency_code") or "INR",
             }
         )
 
     for _, row in expired_discount_df.iterrows():
-        month = pd.Timestamp(
-            row["billing_period_start"]
-        )
-
-        key = (
-            f"EXPDISC_{int(row['account_id'])}_"
-            f"{month.strftime('%Y%m')}"
-        )
-
-        register_detection(key, month)
+        month = pd.Timestamp(row["billing_period_start"])
+        split = _split_for_month(month)
+        key = f"EXPDISC_{int(row['account_id'])}_{month.strftime('%Y%m')}"
+        sql_detected_by_split[split].add(key)
+        combined_detected_by_split[split].add(key)
 
         alert_records.append(
             {
@@ -333,25 +303,17 @@ def run_deterministic_and_ml_detection(
                 "detection_source": "deterministic_sql",
                 "model_version": "sql-v1",
                 "anomaly_score": None,
-                "estimated_exposure": round(
-                    float(row["estimated_leak_with_tax"]),
-                    2,
-                ),
+                "estimated_exposure": round(float(row["estimated_leak_with_tax"]), 2),
                 "currency_code": row.get("currency_code") or "INR",
             }
         )
 
     for _, row in duplicate_invoice_df.iterrows():
-        month = pd.Timestamp(
-            row["billing_period_start"]
-        )
-
-        key = (
-            f"DUPINV_{int(row['account_id'])}_"
-            f"{month.strftime('%Y%m')}"
-        )
-
-        register_detection(key, month)
+        month = pd.Timestamp(row["billing_period_start"])
+        split = _split_for_month(month)
+        key = f"DUPINV_{int(row['account_id'])}_{month.strftime('%Y%m')}"
+        sql_detected_by_split[split].add(key)
+        combined_detected_by_split[split].add(key)
 
         alert_records.append(
             {
@@ -362,25 +324,17 @@ def run_deterministic_and_ml_detection(
                 "detection_source": "deterministic_sql",
                 "model_version": "sql-v1",
                 "anomaly_score": None,
-                "estimated_exposure": round(
-                    float(row["duplicate_charge_amount"]),
-                    2,
-                ),
+                "estimated_exposure": round(float(row["duplicate_charge_amount"]), 2),
                 "currency_code": row.get("currency_code") or "INR",
             }
         )
 
     for _, row in refund_anomalies.iterrows():
-        month = pd.Timestamp(
-            row["billing_month"]
-        )
-
-        key = (
-            f"ANOMREF_{int(row['account_id'])}_"
-            f"{month.strftime('%Y%m')}"
-        )
-
-        register_detection(key, month)
+        month = pd.Timestamp(row["billing_month"])
+        split = _split_for_month(month)
+        key = f"ANOMREF_{int(row['account_id'])}_{month.strftime('%Y%m')}"
+        ml_detected_by_split[split].add(key)
+        combined_detected_by_split[split].add(key)
 
         alert_records.append(
             {
@@ -390,59 +344,38 @@ def run_deterministic_and_ml_detection(
                 "billing_month_start": month.strftime("%Y-%m-%d"),
                 "detection_source": "hybrid_ml",
                 "model_version": "iforest-v2",
-                "anomaly_score": round(
-                    float(row["anomaly_score"]),
-                    4,
-                ),
-                "estimated_exposure": round(
-                    float(row["total_refund_amount"]),
-                    2,
-                ),
+                "anomaly_score": round(float(row["anomaly_score"]), 4),
+                "estimated_exposure": round(float(row["total_refund_amount"]), 2),
                 "currency_code": row.get("currency_code") or "INR",
             }
         )
 
     if persist_alerts:
-        saved = sync_alerts_to_db(
-            engine,
-            alert_records,
-        )
+        saved = sync_alerts_to_db(alert_records)
+        print(f"Synced {saved} alerts to dbo.leakage_alerts.")
 
-        print(
-            f"Synced {saved} alerts to dbo.leakage_alerts."
-        )
-
-    print(
-        "\n=== BENCHMARK VS GROUND TRUTH BY SPLIT ==="
-    )
-
-    for split_name in (
-        "train",
-        "validation",
-        "test",
+    for section_title, bucket_map, type_filter in (
+        ("DETERMINISTIC SQL RULES BY SPLIT", sql_detected_by_split, {"underbilling_overage", "expired_discount_applied", "duplicate_invoice_charge"}),
+        ("OUT-OF-SAMPLE ML (REFUNDS) BY SPLIT", ml_detected_by_split, {"anomalous_refund_spike"}),
+        ("COMBINED DETECTION BY SPLIT", combined_detected_by_split, None),
     ):
-        split_gt = ground_truth_df[
-            ground_truth_df["evaluation_split"] == split_name
-        ]
-
-        metrics = _compute_split_metrics(
-            split_name,
-            split_gt,
-            detected_by_split[split_name],
-        )
-
-        print(
-            f"{metrics['split']:<10} | "
-            f"cases={metrics['gt_cases']:<2} | "
-            f"TP={metrics['tp']:<2} | "
-            f"FN={metrics['fn']:<2} | "
-            f"FP={metrics['fp']:<2} | "
-            f"Precision={metrics['precision']:.3f} | "
-            f"Recall={metrics['recall']:.3f}"
-        )
+        print(f"\n=== {section_title} ===")
+        for split_name in ("train", "validation", "test"):
+            split_gt = ground_truth_df[ground_truth_df["evaluation_split"] == split_name]
+            if type_filter is not None:
+                split_gt = split_gt[split_gt["leak_type"].isin(type_filter)]
+            metrics = _compute_split_metrics(split_name, split_gt, bucket_map[split_name])
+            print(
+                f"{metrics['split']:<10} | "
+                f"cases={metrics['gt_cases']:<2} | "
+                f"TP={metrics['tp']:<2} | "
+                f"FN={metrics['fn']:<2} | "
+                f"FP={metrics['fp']:<2} | "
+                f"Precision={metrics['precision']:.3f} | "
+                f"Recall={metrics['recall']:.3f}"
+            )
 
 
 if __name__ == "__main__":
-    run_deterministic_and_ml_detection(
-        persist_alerts=False
-    )
+    run_deterministic_and_ml_detection(persist_alerts=False)
+    
