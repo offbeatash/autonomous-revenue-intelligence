@@ -2,6 +2,7 @@ from datetime import date
 import hmac
 import logging
 import os
+import time
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 import pandas as pd
@@ -9,8 +10,39 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import text
 
 from src.agents.investigator import build_deterministic_report
-from src.agents.sql_tools import get_engine_cached, run_safe_select
+from src.agents.sql_tools import (
+    fetch_alert_by_id,
+    fetch_alerts_rows,
+    fetch_leak_summary_metrics,
+    fetch_ml_feature_rows,
+    fetch_reconciliation_rows,
+    get_engine_cached,
+)
 from src.detection.anomaly_detector import score_ml_features
+
+_ML_CACHE: dict[str, object] = {"ts": 0.0, "df": None}
+_ML_CACHE_TTL_SEC = 60.0
+
+
+def _get_scored_ml_df(allowed: set[int] | None) -> pd.DataFrame:
+    cache_key = f"{os.getenv('ALLOW_ALL_ACCOUNTS', '')}:{os.getenv('ALLOWED_ACCOUNT_IDS', '')}"
+    now = time.monotonic()
+    if (
+        _ML_CACHE["df"] is not None
+        and _ML_CACHE.get("key") == cache_key
+        and (now - float(_ML_CACHE["ts"])) < _ML_CACHE_TTL_SEC
+    ):
+        return _ML_CACHE["df"]  # type: ignore[return-value]
+
+    rows = fetch_ml_feature_rows(allowed_account_ids=allowed, max_rows=2000)
+    if not rows:
+        empty_df = pd.DataFrame()
+        _ML_CACHE.update({"ts": now, "key": cache_key, "df": empty_df})
+        return empty_df
+
+    scored = score_ml_features(pd.DataFrame(rows))
+    _ML_CACHE.update({"ts": now, "key": cache_key, "df": scored})
+    return scored
 
 logger = logging.getLogger(__name__)
 app = FastAPI(title="Autonomous Revenue Intelligence API", version="0.2.0")
@@ -59,12 +91,24 @@ def require_api_key(x_api_key: str | None = Header(default=None, alias="X-API-Ke
         raise HTTPException(status_code=401, detail="Invalid or missing API key.")
 
 
-def authorize_account_access(account_id: int) -> None:
+def get_authorized_account_ids() -> set[int] | None:
+    """
+    Returns None if global tenant access is explicitly opted into via ALLOW_ALL_ACCOUNTS=1;
+    otherwise returns the explicit set of account IDs in ALLOWED_ACCOUNT_IDS (empty set = fail closed).
+    """
+    if os.getenv("ALLOW_ALL_ACCOUNTS", "").strip() == "1":
+        return None
     raw_allowed = os.getenv("ALLOWED_ACCOUNT_IDS", "").strip()
     if not raw_allowed:
+        return set()
+    return {int(item.strip()) for item in raw_allowed.split(",") if item.strip().isdigit()}
+
+
+def authorize_account_access(account_id: int) -> None:
+    allowed = get_authorized_account_ids()
+    if allowed is None:
         return
-    allowed_ids = {int(item.strip()) for item in raw_allowed.split(",") if item.strip().isdigit()}
-    if account_id not in allowed_ids:
+    if int(account_id) not in allowed:
         raise HTTPException(status_code=403, detail="Not authorized for this account_id.")
 
 
@@ -92,28 +136,10 @@ def health():
 
 @app.get("/leaks/summary", dependencies=[Depends(require_api_key)])
 def leaks_summary():
-    underbill = run_safe_select(
-        "SELECT COUNT(*) AS cnt, COALESCE(SUM(underbilled_overage_gap * (1.0 + effective_tax_rate)), 0) AS est_inr "
-        "FROM dbo.vw_monthly_usage_vs_billing WHERE underbilled_overage_gap > 0.01"
-    )
-    exp_disc = run_safe_select(
-        "SELECT COUNT(*) AS cnt, COALESCE(SUM(estimated_leak_with_tax), 0) AS est_inr "
-        "FROM dbo.vw_expired_discount_leaks"
-    )
-    dup_inv = run_safe_select(
-        "SELECT COUNT(*) AS cnt, COALESCE(SUM(duplicate_charge_amount), 0) AS est_inr "
-        "FROM dbo.vw_duplicate_invoice_leaks"
-    )
-    anom_refund = run_safe_select(
-        "SELECT COUNT(*) AS cnt, COALESCE(SUM(refund_amount), 0) AS est_inr "
-        "FROM dbo.refunds WHERE status IN ('approved', 'processed')"
-    )
-    return {
-        "underbilling_overage": underbill[0],
-        "expired_discount_applied": exp_disc[0],
-        "duplicate_invoice_charge": dup_inv[0],
-        "anomalous_refund_spike": anom_refund[0],
-    }
+    allowed = get_authorized_account_ids()
+    if allowed is not None and len(allowed) == 0:
+        raise HTTPException(status_code=403, detail="No authorized accounts configured.")
+    return fetch_leak_summary_metrics(allowed_account_ids=allowed)
 
 
 @app.get("/reconciliation", dependencies=[Depends(require_api_key)])
@@ -121,13 +147,12 @@ def reconciliation_summary(
     only_discrepancies: bool = Query(default=True),
     limit: int = Query(default=50, ge=1, le=500),
 ):
-    where_clause = (
-        "WHERE reconciliation_status NOT IN ('reconciled', 'voided')"
-        if only_discrepancies
-        else ""
-    )
-    rows = run_safe_select(
-        f"SELECT * FROM dbo.vw_payment_reconciliation {where_clause}",
+    allowed = get_authorized_account_ids()
+    if allowed is not None and len(allowed) == 0:
+        raise HTTPException(status_code=403, detail="No authorized accounts configured.")
+    rows = fetch_reconciliation_rows(
+        only_discrepancies=only_discrepancies,
+        allowed_account_ids=allowed,
         max_rows=limit,
     )
     return {"count": len(rows), "items": rows}
@@ -135,7 +160,10 @@ def reconciliation_summary(
 
 @app.get("/ml/anomalies", dependencies=[Depends(require_api_key)])
 def ml_anomalies(limit: int = Query(default=25, ge=1, le=200)):
-    rows = run_safe_select("SELECT * FROM dbo.vw_account_month_ml_features", max_rows=2000)
+    allowed = get_authorized_account_ids()
+    if allowed is not None and len(allowed) == 0:
+        raise HTTPException(status_code=403, detail="No authorized accounts configured.")
+    rows = fetch_ml_feature_rows(allowed_account_ids=allowed, max_rows=2000)
     if not rows:
         return {"total_scored_rows": 0, "flagged_count": 0, "anomalies": []}
 
@@ -166,16 +194,12 @@ def ml_anomalies(limit: int = Query(default=25, ge=1, le=200)):
 
 @app.get("/alerts", dependencies=[Depends(require_api_key)])
 def list_alerts(status: str | None = Query(default=None), limit: int = Query(default=50, ge=1, le=500)):
-    if status:
-        if status not in VALID_ALERT_STATUSES:
-            raise HTTPException(status_code=400, detail="Invalid alert status.")
-        rows = run_safe_select(
-            "SELECT * FROM dbo.leakage_alerts WHERE status = :st",
-            params={"st": status},
-            max_rows=limit,
-        )
-    else:
-        rows = run_safe_select("SELECT * FROM dbo.leakage_alerts", max_rows=limit)
+    if status and status not in VALID_ALERT_STATUSES:
+        raise HTTPException(status_code=400, detail="Invalid alert status.")
+    allowed = get_authorized_account_ids()
+    if allowed is not None and len(allowed) == 0:
+        raise HTTPException(status_code=403, detail="No authorized accounts configured.")
+    rows = fetch_alerts_rows(status=status, allowed_account_ids=allowed, max_rows=limit)
     return {"count": len(rows), "alerts": rows}
 
 
@@ -183,8 +207,14 @@ def list_alerts(status: str | None = Query(default=None), limit: int = Query(def
 def update_alert(alert_id: int, req: AlertUpdateRequest):
     if req.status not in VALID_ALERT_STATUSES:
         raise HTTPException(status_code=400, detail="Invalid alert status.")
-    engine = get_engine_cached(readonly=False)
-    with engine.begin() as conn:
+
+    existing = fetch_alert_by_id(alert_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="Alert not found.")
+    authorize_account_access(int(existing["account_id"]))
+
+    writer_engine = get_engine_cached(role="alert_writer")
+    with writer_engine.begin() as conn:
         res = conn.execute(
             text("""
                 UPDATE dbo.leakage_alerts

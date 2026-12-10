@@ -16,8 +16,9 @@ random.seed(SEED)
 np.random.seed(SEED)
 
 
-def quantize_money(val: float) -> Decimal:
-    return Decimal(str(val)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+def quantize_money(val: float | Decimal) -> Decimal:
+    dec_val = val if isinstance(val, Decimal) else Decimal(str(val))
+    return dec_val.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
 
 
 def get_engine():
@@ -37,14 +38,17 @@ def get_engine():
 def _assert_safe_reset_target() -> None:
     host = os.getenv("MSSQL_HOST", "localhost").strip().lower()
     db_name = os.getenv("MSSQL_DB", "").strip().lower()
-    allow_non_local = os.getenv("ALLOW_NON_LOCAL_RESET", "").strip() == "1"
+    allow_reset = (
+        os.getenv("ALLOW_NON_LOCAL_RESET", "").strip() == "1"
+        or os.getenv("ALLOW_DATA_RESET", "").strip() == "1"
+    )
 
-    if host not in {"localhost", "127.0.0.1", "::1"} and not allow_non_local:
+    if host not in {"localhost", "127.0.0.1", "::1"} and not allow_reset:
         raise RuntimeError(
             f"Refusing to delete rows on non-local host '{host}'. "
             "Set ALLOW_NON_LOCAL_RESET=1 if you really mean to run this there."
         )
-    if "prod" in db_name and not allow_non_local:
+    if "prod" in db_name and not allow_reset:
         raise RuntimeError(
             f"Refusing to delete rows on database '{db_name}'. "
             "Set ALLOW_NON_LOCAL_RESET=1 if you really mean to run this there."
@@ -53,10 +57,12 @@ def _assert_safe_reset_target() -> None:
 
 def reset_tables(conn):
     _assert_safe_reset_target()
+    # Child-to-parent order respects foreign keys across operational and evaluation tables.
     tables = [
         "evaluation.eval_leakage_ground_truth",
         "dbo.refunds",
         "dbo.payments",
+        "dbo.invoice_lines",
         "dbo.invoices",
         "dbo.usage_events",
         "dbo.subscriptions",
@@ -64,9 +70,19 @@ def reset_tables(conn):
         "dbo.plans",
     ]
     for tbl in tables:
-        conn.execute(text(f"DELETE FROM {tbl};"))
-    for tbl in tables:
-        conn.execute(text(f"DBCC CHECKIDENT ('{tbl}', RESEED, 0);"))
+        exists = conn.execute(
+            text("SELECT OBJECT_ID(:t)"),
+            {"t": tbl},
+        ).scalar()
+        if exists is not None:
+            conn.execute(text(f"DELETE FROM {tbl};"))
+    for tbl in reversed(tables):
+        exists = conn.execute(
+            text("SELECT OBJECT_ID(:t)"),
+            {"t": tbl},
+        ).scalar()
+        if exists is not None:
+            conn.execute(text(f"DBCC CHECKIDENT ('{tbl}', RESEED, 0);"))
 
 
 def seed_plans(conn):
@@ -148,6 +164,35 @@ def seed_accounts_and_subscriptions(conn, plans_map, num_accounts=120):
         )
 
 
+def _insert_invoice_lines(conn, inv_id: int, aid: int, base_price: Decimal, billed_overage: Decimal, discount_amt: Decimal):
+    has_lines = conn.execute(text("SELECT OBJECT_ID('dbo.invoice_lines')")).scalar()
+    if has_lines is None:
+        return
+    conn.execute(
+        text("""
+            INSERT INTO dbo.invoice_lines (invoice_id, account_id, line_type, description, quantity, unit_price, line_amount)
+            VALUES (:iid, :aid, 'base_subscription', 'Monthly base subscription', 1, :ba, :ba)
+        """),
+        {"iid": inv_id, "aid": aid, "ba": base_price},
+    )
+    if billed_overage > Decimal("0"):
+        conn.execute(
+            text("""
+                INSERT INTO dbo.invoice_lines (invoice_id, account_id, line_type, description, quantity, unit_price, line_amount)
+                VALUES (:iid, :aid, 'seat_overage', 'Billed usage overage', 1, :oa, :oa)
+            """),
+            {"iid": inv_id, "aid": aid, "oa": billed_overage},
+        )
+    if discount_amt > Decimal("0"):
+        conn.execute(
+            text("""
+                INSERT INTO dbo.invoice_lines (invoice_id, account_id, line_type, description, quantity, unit_price, line_amount)
+                VALUES (:iid, :aid, 'discount', 'Applied subscription discount', 1, :da, :da)
+            """),
+            {"iid": inv_id, "aid": aid, "da": discount_amt},
+        )
+
+
 def generate_usage_billing_and_leaks(conn):
     subs = conn.execute(text("SELECT * FROM dbo.subscriptions ORDER BY account_id")).mappings().all()
     months = [date(2025, 11, 1) + pd.DateOffset(months=m) for m in range(12)]
@@ -173,6 +218,7 @@ def generate_usage_billing_and_leaks(conn):
         api_rate = Decimal(str(sub["overage_rate_per_1k"]))
         disc_pct = Decimal(str(sub["discount_pct"]))
         disc_exp = sub["discount_expires_at"]
+        tax_rate = Decimal(str(sub.get("tax_rate") or "0.18"))
 
         for m_start in months:
             m_end = (pd.Timestamp(m_start) + pd.offsets.MonthEnd(1)).date()
@@ -228,7 +274,7 @@ def generate_usage_billing_and_leaks(conn):
                 discount_amt = Decimal("0.0000")
 
             taxable = gross - discount_amt
-            tax_amt = quantize_money(taxable * Decimal("0.18"))
+            tax_amt = quantize_money(taxable * tax_rate)
 
             inv_num = f"INV-{m_start.strftime('%Y%m')}-{inv_counter:05d}"
             inv_counter += 1
@@ -239,11 +285,11 @@ def generate_usage_billing_and_leaks(conn):
                         invoice_number, account_id, subscription_id,
                         billing_period_start, billing_period_end,
                         billed_seats, billed_api_calls,
-                        base_amount, overage_amount, discount_amount, tax_amount,
+                        base_amount, overage_amount, discount_amount, tax_rate, tax_amount,
                         status, issued_at, due_date
                     ) VALUES (
                         :inum, :aid, :sid, :bps, :bpe,
-                        :bs, :bapi, :ba, :oa, :da, :ta,
+                        :bs, :bapi, :ba, :oa, :da, :tr, :ta,
                         'paid', :iss, :due
                     )
                 """),
@@ -258,6 +304,7 @@ def generate_usage_billing_and_leaks(conn):
                     "ba": base_price,
                     "oa": billed_overage,
                     "da": discount_amt,
+                    "tr": tax_rate,
                     "ta": tax_amt,
                     "iss": issued_dt,
                     "due": m_end + timedelta(days=15),
@@ -269,6 +316,7 @@ def generate_usage_billing_and_leaks(conn):
             ).mappings().first()
             inv_id = int(inv_row["invoice_id"])
             total_amt = Decimal(str(inv_row["total_amount"]))
+            _insert_invoice_lines(conn, inv_id, aid, base_price, billed_overage, discount_amt)
 
             conn.execute(
                 text("""
@@ -294,7 +342,7 @@ def generate_usage_billing_and_leaks(conn):
             split = "train" if m_start < date(2026, 7, 1) else ("validation" if m_start < date(2026, 9, 1) else "test")
 
             if is_underbill_month and expected_overage > 0:
-                loss = quantize_money(expected_overage * Decimal("1.18"))
+                loss = quantize_money(expected_overage * (Decimal("1") + tax_rate))
                 ground_truth_rows.append(
                     {
                         "scenario_key": f"UNDERBILL_{aid}_{m_start.strftime('%Y%m')}",
@@ -312,7 +360,7 @@ def generate_usage_billing_and_leaks(conn):
                 )
 
             if buggy_expired_discount and discount_amt > 0:
-                loss = quantize_money(discount_amt * Decimal("1.18"))
+                loss = quantize_money(discount_amt * (Decimal("1") + tax_rate))
                 ground_truth_rows.append(
                     {
                         "scenario_key": f"EXPDISC_{aid}_{m_start.strftime('%Y%m')}",
@@ -337,11 +385,11 @@ def generate_usage_billing_and_leaks(conn):
                             invoice_number, account_id, subscription_id,
                             billing_period_start, billing_period_end,
                             billed_seats, billed_api_calls,
-                            base_amount, overage_amount, discount_amount, tax_amount,
+                            base_amount, overage_amount, discount_amount, tax_rate, tax_amount,
                             status, issued_at, due_date
                         ) VALUES (
                             :inum, :aid, :sid, :bps, :bpe,
-                            :bs, :bapi, :ba, :oa, :da, :ta,
+                            :bs, :bapi, :ba, :oa, :da, :tr, :ta,
                             'paid', :iss, :due
                         )
                     """),
@@ -356,6 +404,7 @@ def generate_usage_billing_and_leaks(conn):
                         "ba": base_price,
                         "oa": billed_overage,
                         "da": discount_amt,
+                        "tr": tax_rate,
                         "ta": tax_amt,
                         "iss": issued_dt + timedelta(hours=random.randint(1, 12)),
                         "due": m_end + timedelta(days=15),
@@ -367,6 +416,7 @@ def generate_usage_billing_and_leaks(conn):
                 ).mappings().first()
                 dup_id = int(dup_inv["invoice_id"])
                 dup_total = Decimal(str(dup_inv["total_amount"]))
+                _insert_invoice_lines(conn, dup_id, aid, base_price, billed_overage, discount_amt)
 
                 conn.execute(
                     text("""
@@ -478,12 +528,16 @@ def print_summary(conn):
         "dbo.subscriptions",
         "dbo.usage_events",
         "dbo.invoices",
+        "dbo.invoice_lines",
         "dbo.payments",
         "dbo.refunds",
+        "dbo.leakage_alerts",
         "evaluation.eval_leakage_ground_truth",
     ]:
-        cnt = conn.execute(text(f"SELECT COUNT(*) FROM {tbl}")).scalar()
-        print(f"{tbl:<40} {cnt:>8,}")
+        exists = conn.execute(text("SELECT OBJECT_ID(:t)"), {"t": tbl}).scalar()
+        if exists is not None:
+            cnt = conn.execute(text(f"SELECT COUNT(*) FROM {tbl}")).scalar()
+            print(f"{tbl:<40} {cnt:>8,}")
 
     print("\n=== PLANTED LEAKAGE GROUND TRUTH ===")
     summary = conn.execute(
@@ -507,4 +561,3 @@ if __name__ == "__main__":
         seed_accounts_and_subscriptions(conn, plans_map, num_accounts=120)
         generate_usage_billing_and_leaks(conn)
         print_summary(conn)
-        

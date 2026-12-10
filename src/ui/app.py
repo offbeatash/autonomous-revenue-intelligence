@@ -40,7 +40,7 @@ tab_ml, tab_recon, tab_investigate = st.tabs(
 
 with tab_ml:
     try:
-        ml_res = requests.get(f"{API_BASE_URL}/ml/anomalies", params={"limit": 25}, headers=HEADERS, timeout=15)
+        ml_res = requests.get(f"{API_BASE_URL}/ml/anomalies", params={"limit": 25}, headers=HEADERS, timeout=100)
         ml_res.raise_for_status()
         ml_data = ml_res.json()
         st.caption(
