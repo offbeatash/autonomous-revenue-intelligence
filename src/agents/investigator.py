@@ -11,6 +11,19 @@ SINGLE_LEAK_TYPES = (
 SUPPORTED_LEAK_TYPES = set(SINGLE_LEAK_TYPES) | {"all"}
 
 
+def _refund_matches_billing_month(ref: dict, invoices: list[dict], billing_month_start: str) -> bool:
+    period_invoice_ids = {
+        inv["invoice_id"]
+        for inv in invoices
+        if str(inv.get("billing_period_start") or "")[:10] == billing_month_start[:10]
+    }
+    if ref.get("invoice_id") is not None and period_invoice_ids:
+        return ref.get("invoice_id") in period_invoice_ids
+    if ref.get("billing_period_start"):
+        return str(ref.get("billing_period_start"))[:10] == billing_month_start[:10]
+    return True
+
+
 def _evaluate_single_leak_type(
     leak_type: str,
     billing_month_start: str,
@@ -68,7 +81,9 @@ def _evaluate_single_leak_type(
 
     if leak_type == "anomalous_refund_spike":
         for ref in refunds:
-            if ref.get("status") in ("approved", "processed"):
+            if ref.get("status") in ("approved", "processed") and _refund_matches_billing_month(
+                ref, invoices, billing_month_start
+            ):
                 ramt = float(ref.get("refund_amount") or 0.0)
                 findings.append(
                     f"Refund {ref['refund_id']} for INR {ramt:.2f} (approved_by={ref.get('approved_by')}, reason={ref.get('reason')})."

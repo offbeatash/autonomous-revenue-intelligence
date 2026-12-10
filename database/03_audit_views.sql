@@ -146,12 +146,15 @@ CREATE OR ALTER VIEW dbo.vw_account_month_ml_features AS
 WITH refund_agg AS (
     SELECT
         r.account_id,
-        DATEFROMPARTS(YEAR(COALESCE(r.refunded_at, r.requested_at)), MONTH(COALESCE(r.refunded_at, r.requested_at)), 1) AS billing_month,
+        inv.billing_period_start AS billing_month,
         COUNT(*) AS refund_count,
         COALESCE(SUM(r.refund_amount), 0) AS total_refund_amount
     FROM dbo.refunds r
+    JOIN dbo.invoices inv
+        ON r.invoice_id = inv.invoice_id
     WHERE r.status IN ('approved', 'processed')
-    GROUP BY r.account_id, DATEFROMPARTS(YEAR(COALESCE(r.refunded_at, r.requested_at)), MONTH(COALESCE(r.refunded_at, r.requested_at)), 1)
+      AND inv.status NOT IN ('void')
+    GROUP BY r.account_id, inv.billing_period_start
 ),
 inv_agg AS (
     SELECT
