@@ -13,7 +13,7 @@ GO
 
 IF NOT EXISTS (SELECT 1 FROM sys.server_principals WHERE name = 'agent_readonly')
 BEGIN
-    CREATE LOGIN agent_readonly WITH PASSWORD = 'StrongReadOnlyPass!2026';
+    CREATE LOGIN agent_readonly WITH PASSWORD = '$(AGENT_PASSWORD)';
 END;
 GO
 

@@ -8,6 +8,8 @@ from sqlalchemy import create_engine, text
 
 load_dotenv()
 
+MAX_ALLOWED_ROWS = 1000
+
 FORBIDDEN_SQL = re.compile(
     r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|EXEC|EXECUTE|MERGE|CREATE|GRANT|DENY|REVOKE|XP_|SP_)\b",
     re.IGNORECASE,
@@ -39,15 +41,8 @@ def run_safe_select(sql_query: str, params: dict | None = None, max_rows: int = 
     if "evaluation" in cleaned.lower() and "eval_leakage_ground_truth" in cleaned.lower():
         raise PermissionError("Access to evaluation schema is restricted.")
 
-    limit = int(max_rows)
-    if re.match(r"^SELECT\b", cleaned, re.IGNORECASE):
-        if re.match(r"^SELECT\s+(DISTINCT|TOP\b)", cleaned, re.IGNORECASE):
-            inner_sql = cleaned
-        else:
-            inner_sql = re.sub(r"^SELECT\b", f"SELECT TOP ({limit})", cleaned, count=1, flags=re.IGNORECASE)
-        final_sql = f"SELECT * FROM ({inner_sql}) AS safe_subquery"
-    else:
-        final_sql = f"SELECT TOP ({limit}) * FROM ({cleaned}) AS safe_subquery"
+    limit = min(max(1, int(max_rows)), MAX_ALLOWED_ROWS)
+    final_sql = f"SELECT TOP ({limit}) * FROM ({cleaned}) AS safe_subquery"
 
     engine = get_readonly_engine()
     with engine.connect() as conn:
