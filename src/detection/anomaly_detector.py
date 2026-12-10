@@ -10,6 +10,14 @@ from sqlalchemy import create_engine, text
 
 load_dotenv()
 
+FEATURE_COLS = [
+    "refund_count",
+    "total_refund_amount",
+    "refund_to_billing_ratio",
+    "mom_billing_change_pct",
+    "invoice_count",
+]
+
 
 def get_engine(readonly: bool = False):
     if readonly:
@@ -27,6 +35,28 @@ def get_engine(readonly: bool = False):
         f"?driver={driver}&TrustServerCertificate=yes"
     )
     return create_engine(conn_str)
+
+
+def _compute_split_metrics(
+    split_name: str,
+    split_gt: pd.DataFrame,
+    detected_keys: set[str],
+) -> dict:
+    gt_keys = set(split_gt["scenario_key"].tolist())
+    tp = len(detected_keys & gt_keys)
+    fn = len(gt_keys - detected_keys)
+    fp = len(detected_keys - gt_keys)
+    recall = tp / max(1, tp + fn)
+    precision = tp / max(1, tp + fp)
+    return {
+        "split": split_name,
+        "gt_cases": len(gt_keys),
+        "tp": tp,
+        "fn": fn,
+        "fp": fp,
+        "precision": round(precision, 3),
+        "recall": round(recall, 3),
+    }
 
 
 def run_deterministic_and_ml_detection():
@@ -62,31 +92,38 @@ def run_deterministic_and_ml_detection():
         0.0,
     )
 
-    feature_cols = [
-        "refund_count",
-        "total_refund_amount",
-        "refund_to_billing_ratio",
-        "mom_billing_change_pct",
-        "invoice_count",
-    ]
-    X = ml_df[feature_cols].fillna(0.0).values
+    train_mask = ml_df["billing_month"] < pd.Timestamp("2026-07-01")
+    if not train_mask.any():
+        raise RuntimeError("No training rows found before 2026-07-01.")
+
+    X_train = ml_df.loc[train_mask, FEATURE_COLS].fillna(0.0).values
+    X_all = ml_df[FEATURE_COLS].fillna(0.0).values
+
     scaler = StandardScaler()
-    X_scaled = scaler.fit_transform(X)
+    scaler.fit(X_train)
+    X_train_scaled = scaler.transform(X_train)
+    X_all_scaled = scaler.transform(X_all)
 
     iso = IsolationForest(n_estimators=200, contamination=0.03, random_state=42)
-    preds = iso.fit_predict(X_scaled)
-    scores = -iso.decision_function(X_scaled)
+    iso.fit(X_train_scaled)
+
+    preds = iso.predict(X_all_scaled)
+    scores = -iso.decision_function(X_all_scaled)
 
     ml_df["is_ml_anomaly"] = preds == -1
     ml_df["anomaly_score"] = scores
 
-    refund_anomalies = ml_df[(ml_df["is_ml_anomaly"]) & (ml_df["total_refund_amount"] > 0)].copy()
+    refund_anomalies = ml_df[
+        (ml_df["total_refund_amount"] > 0)
+        & ((ml_df["is_ml_anomaly"]) | (ml_df["refund_to_billing_ratio"].fillna(0.0) >= 0.5))
+    ].copy()
 
-    print("=== DETERMINISTIC + ML DETECTION COUNTS ===")
+    print("=== DETERMINISTIC + OUT-OF-SAMPLE ML DETECTION COUNTS ===")
+    print(f"Train rows fitted:            {int(train_mask.sum())}")
     print(f"Underbilling candidates:      {len(underbill_df)}")
     print(f"Expired discount candidates:  {len(exp_disc_df)}")
     print(f"Duplicate invoice candidates: {len(dup_inv_df)}")
-    print(f"ML refund anomaly rows:       {len(refund_anomalies)}")
+    print(f"Refund anomaly rows:          {len(refund_anomalies)}")
 
     detected_keys = set()
     for _, r in underbill_df.iterrows():
@@ -102,16 +139,14 @@ def run_deterministic_and_ml_detection():
         m_str = pd.Timestamp(r["billing_month"]).strftime("%Y%m")
         detected_keys.add(f"ANOMREF_{int(r['account_id'])}_{m_str}")
 
-    gt_keys = set(gt_df["scenario_key"].tolist())
-    tp = len(detected_keys & gt_keys)
-    fn = len(gt_keys - detected_keys)
-    fp = len(detected_keys - gt_keys)
-    recall = tp / max(1, tp + fn)
-    precision = tp / max(1, tp + fp)
-
-    print("\n=== BENCHMARK VS GROUND TRUTH (ALL 69 CASES) ===")
-    print(f"True Positives: {tp} | False Negatives: {fn} | False Positives: {fp}")
-    print(f"Precision: {precision:.3f} | Recall: {recall:.3f}")
+    print("\n=== BENCHMARK VS GROUND TRUTH BY SPLIT ===")
+    for split_name in ("train", "validation", "test"):
+        split_gt = gt_df[gt_df["evaluation_split"] == split_name]
+        m = _compute_split_metrics(split_name, split_gt, detected_keys)
+        print(
+            f"{m['split']:<10} | cases={m['gt_cases']:<2} | TP={m['tp']:<2} | "
+            f"FN={m['fn']:<2} | FP={m['fp']:<2} | Precision={m['precision']:.3f} | Recall={m['recall']:.3f}"
+        )
 
 
 if __name__ == "__main__":
