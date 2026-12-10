@@ -179,8 +179,11 @@ def generate_usage_billing_and_leaks(conn):
             days_in_month = (m_end - m_start).days + 1
 
             is_underbill_month = (aid in underbill_accounts) and (m_start >= date(2026, 7, 1))
-            peak_seats = sub["contracted_seats"] + (8 if is_underbill_month else random.choice([0, 0, 1]))
-            daily_api_base = int((inc_api * (1.45 if is_underbill_month else random.uniform(0.55, 0.92))) / days_in_month)
+            peak_seats = sub["contracted_seats"] + (random.randint(5, 12) if is_underbill_month else random.choice([0, 0, 1]))
+            daily_api_base = int(
+                (inc_api * (random.uniform(1.25, 1.75) if is_underbill_month else random.uniform(0.55, 0.92)))
+                / days_in_month
+            )
 
             monthly_api_total = 0
             for d_offset in range(days_in_month):
@@ -208,7 +211,7 @@ def generate_usage_billing_and_leaks(conn):
             billed_seats = inc_seats if is_underbill_month else peak_seats
             billed_api = inc_api if is_underbill_month else monthly_api_total
 
-            issued_dt = datetime.combine(m_end, datetime.min.time()) + timedelta(hours=6)
+            issued_dt = datetime.combine(m_end, datetime.min.time()) + timedelta(hours=random.randint(2, 18))
 
             discount_valid = disc_pct > 0 and (disc_exp is None or issued_dt <= disc_exp)
             buggy_expired_discount = (
@@ -326,7 +329,7 @@ def generate_usage_billing_and_leaks(conn):
                 )
 
             if (aid in duplicate_invoice_accounts) and (m_start in {date(2026, 8, 1), date(2026, 9, 1)}):
-                dup_num = f"INV-{m_start.strftime('%Y%m')}-{inv_counter:05d}-DUP"
+                dup_num = f"INV-{m_start.strftime('%Y%m')}-{inv_counter:05d}"
                 inv_counter += 1
                 conn.execute(
                     text("""
@@ -354,7 +357,7 @@ def generate_usage_billing_and_leaks(conn):
                         "oa": billed_overage,
                         "da": discount_amt,
                         "ta": tax_amt,
-                        "iss": issued_dt + timedelta(hours=4),
+                        "iss": issued_dt + timedelta(hours=random.randint(1, 12)),
                         "due": m_end + timedelta(days=15),
                     },
                 )
@@ -399,7 +402,8 @@ def generate_usage_billing_and_leaks(conn):
                 )
 
             if (aid in refund_spike_accounts) and (m_start >= date(2026, 8, 1)):
-                refund_amt = quantize_money(total_amt * Decimal("0.85"))
+                refund_ratio = Decimal(str(round(random.uniform(0.72, 0.95), 2)))
+                refund_amt = quantize_money(total_amt * refund_ratio)
                 conn.execute(
                     text("""
                         INSERT INTO dbo.refunds (
@@ -429,7 +433,7 @@ def generate_usage_billing_and_leaks(conn):
                         "invoice_id": inv_id,
                         "expected_loss_amount": refund_amt,
                         "root_cause_description": (
-                            f"Unapproved 85% refund ({refund_amt}) issued against {inv_num} without ticket verification."
+                            f"Unapproved refund ({refund_amt}) issued against {inv_num} without ticket verification."
                         ),
                         "severity": "high",
                         "evaluation_split": split,

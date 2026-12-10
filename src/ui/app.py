@@ -19,19 +19,35 @@ try:
     summary_res.raise_for_status()
     summary = summary_res.json()
 
-    c1, c2, c3 = st.columns(3)
+    c1, c2, c3, c4 = st.columns(4)
     ub = summary.get("underbilling_overage", {})
     ed = summary.get("expired_discount_applied", {})
     di = summary.get("duplicate_invoice_charge", {})
+    ar = summary.get("anomalous_refund_spike", {})
 
     c1.metric("Underbilling Overages", f"{ub.get('cnt', 0)} cases", f"INR {float(ub.get('est_inr', 0)):,.2f}")
     c2.metric("Expired Discounts", f"{ed.get('cnt', 0)} cases", f"INR {float(ed.get('est_inr', 0)):,.2f}")
     c3.metric("Duplicate Invoices", f"{di.get('cnt', 0)} cases", f"INR {float(di.get('est_inr', 0)):,.2f}")
+    c4.metric("Refund Spikes", f"{ar.get('cnt', 0)} cases", f"INR {float(ar.get('est_inr', 0)):,.2f}")
 except Exception as exc:
     st.warning(f"Could not load /leaks/summary from {API_BASE_URL}: {exc}")
 
 st.divider()
 
+st.subheader("Out-of-Sample ML Refund Anomalies")
+try:
+    ml_res = requests.get(f"{API_BASE_URL}/ml/anomalies", params={"limit": 20}, headers=HEADERS, timeout=15)
+    ml_res.raise_for_status()
+    ml_data = ml_res.json()
+    st.caption(
+        f"Flagged {ml_data.get('flagged_count', 0)} account-months out of {ml_data.get('total_scored_rows', 0)} scored rows"
+    )
+    if ml_data.get("anomalies"):
+        st.dataframe(ml_data["anomalies"], use_container_width=True)
+except Exception as exc:
+    st.info(f"ML anomaly feed unavailable: {exc}")
+
+st.divider()
 
 st.subheader("Investigate Account Billing Period")
 col1, col2, col3 = st.columns(3)
@@ -67,6 +83,9 @@ if st.button("Run Investigation", type="primary"):
         report = res.json()
 
         st.metric("Estimated Exposure", f"INR {float(report.get('estimated_exposure_inr', 0)):,.2f}")
+        if report.get("exposure_breakdown_inr"):
+            st.markdown("**Exposure Breakdown by Leak Type (INR)**")
+            st.json(report["exposure_breakdown_inr"])
         if report.get("executive_summary"):
             st.info(report["executive_summary"])
 
@@ -78,3 +97,4 @@ if st.button("Run Investigation", type="primary"):
             st.json(report)
     except Exception as exc:
         st.error(f"Investigation failed: {exc}")
+        

@@ -8,7 +8,7 @@ from sqlalchemy import create_engine, text
 
 load_dotenv()
 
-MAX_ALLOWED_ROWS = 1000
+MAX_ALLOWED_ROWS = 5000
 
 FORBIDDEN_SQL = re.compile(
     r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|EXEC|EXECUTE|MERGE|CREATE|GRANT|DENY|REVOKE|XP_|SP_)\b",
@@ -71,10 +71,10 @@ def get_account_billing_evidence(account_id: int, billing_month_start: str) -> d
                overage_amount, discount_amount, tax_amount, total_amount, status, issued_at
         FROM dbo.invoices
         WHERE account_id = :aid AND billing_period_start = :bms
-        ORDER BY issued_at ASC, invoice_id ASC
         """,
         params={"aid": int(account_id), "bms": billing_month_start},
     )
+    invoices.sort(key=lambda r: (str(r.get("issued_at") or ""), int(r.get("invoice_id") or 0)))
 
     usage_summary = run_safe_select(
         """

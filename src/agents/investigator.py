@@ -48,22 +48,27 @@ def _evaluate_single_leak_type(
     )
     disc_exp = acct.get("discount_expires_at")
 
-    for inv in invoices:
+    sorted_invoices = sorted(
+        invoices,
+        key=lambda x: (str(x.get("issued_at") or ""), int(x.get("invoice_id") or 0)),
+    )
+
+    for idx, inv in enumerate(sorted_invoices):
         inv_num = inv["invoice_number"]
         billed_ov = float(inv["overage_amount"] or 0.0)
         disc_amt = float(inv["discount_amount"] or 0.0)
         total_amt = float(inv["total_amount"] or 0.0)
 
         if leak_type == "duplicate_invoice_charge":
-            if "-DUP" in str(inv_num) or len(invoices) > 1:
+            if len(sorted_invoices) > 1:
                 findings.append(
-                    f"Multiple or duplicate invoices detected for period {billing_month_start}: {inv_num} (INR {total_amt:.2f})."
+                    f"Multiple invoices detected for period {billing_month_start}: {inv_num} (INR {total_amt:.2f})."
                 )
-            if "-DUP" in str(inv_num):
+            if idx > 0:
                 exposure += total_amt
 
         elif leak_type == "underbilling_overage":
-            if expected_overage > billed_ov + 0.01 and "-DUP" not in str(inv_num):
+            if idx == 0 and expected_overage > billed_ov + 0.01:
                 gap = (expected_overage - billed_ov) * 1.18
                 findings.append(
                     f"Usage vs billing gap on {inv_num}: peak_seats={peak_seats} (included={inc_seats}), "
@@ -82,7 +87,7 @@ def _evaluate_single_leak_type(
     if leak_type == "anomalous_refund_spike":
         for ref in refunds:
             if ref.get("status") in ("approved", "processed") and _refund_matches_billing_month(
-                ref, invoices, billing_month_start
+                ref, sorted_invoices, billing_month_start
             ):
                 ramt = float(ref.get("refund_amount") or 0.0)
                 findings.append(

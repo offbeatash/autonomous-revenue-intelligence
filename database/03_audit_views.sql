@@ -12,7 +12,7 @@ WITH monthly_usage AS (
     FROM dbo.usage_events u
     GROUP BY u.account_id, DATEFROMPARTS(YEAR(u.event_date), MONTH(u.event_date), 1)
 ),
-monthly_inv AS (
+ranked_inv AS (
     SELECT
         i.account_id,
         i.subscription_id,
@@ -28,9 +28,33 @@ monthly_inv AS (
         i.tax_amount,
         i.total_amount,
         i.status AS invoice_status,
-        i.issued_at
+        i.issued_at,
+        ROW_NUMBER() OVER (
+            PARTITION BY i.subscription_id, i.billing_period_start
+            ORDER BY i.issued_at ASC, i.invoice_id ASC
+        ) AS rn
     FROM dbo.invoices i
-    WHERE i.invoice_number NOT LIKE '%-DUP'
+    WHERE i.status NOT IN ('void')
+),
+monthly_inv AS (
+    SELECT
+        account_id,
+        subscription_id,
+        invoice_id,
+        invoice_number,
+        billing_period_start,
+        billing_period_end,
+        billed_seats,
+        billed_api_calls,
+        base_amount,
+        overage_amount,
+        discount_amount,
+        tax_amount,
+        total_amount,
+        invoice_status,
+        issued_at
+    FROM ranked_inv
+    WHERE rn = 1
 )
 SELECT
     inv.account_id,
