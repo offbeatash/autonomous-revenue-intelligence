@@ -20,6 +20,48 @@ NUMBER_PATTERN = re.compile(
 
 ISO_DATE_PATTERN = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 CURRENCY_PATTERN = re.compile(r"\b[A-Z]{3}\b")
+CURRENCY_SYMBOL_PATTERN = re.compile(r"[₹$€£¥]")
+SYMBOL_TO_CODE = {"₹": "INR", "$": "USD", "€": "EUR", "£": "GBP", "¥": "JPY"}
+ISO_4217_CURRENCIES = {
+    "AED", "AFN", "ALL", "AMD", "ANG", "AOA", "ARS", "AUD", "AWG", "AZN",
+    "BAM", "BBD", "BDT", "BGN", "BHD", "BIF", "BMD", "BND", "BOB", "BRL",
+    "BSD", "BTN", "BWP", "BYN", "BZD", "CAD", "CDF", "CHF", "CLP", "CNY",
+    "COP", "CRC", "CUP", "CVE", "CZK", "DJF", "DKK", "DOP", "DZD", "EGP",
+    "ERN", "ETB", "EUR", "FJD", "FKP", "GBP", "GEL", "GHS", "GIP", "GMD",
+    "GNF", "GTQ", "GYD", "HKD", "HNL", "HRK", "HTG", "HUF", "IDR", "ILS",
+    "INR", "IQD", "IRR", "ISK", "JMD", "JOD", "JPY", "KES", "KGS", "KHR",
+    "KMF", "KPW", "KRW", "KWD", "KYD", "KZT", "LAK", "LBP", "LKR", "LRD",
+    "LSL", "LYD", "MAD", "MDL", "MGA", "MKD", "MMK", "MNT", "MOP", "MRU",
+    "MUR", "MVR", "MWK", "MXN", "MYR", "MZN", "NAD", "NGN", "NIO", "NOK",
+    "NPR", "NZD", "OMR", "PAB", "PEN", "PGK", "PHP", "PKR", "PLN", "PYG",
+    "QAR", "RON", "RSD", "RUB", "RWF", "SAR", "SBD", "SCR", "SDG", "SEK",
+    "SGD", "SHP", "SLE", "SOS", "SRD", "SSP", "STN", "SYP", "SZL", "THB",
+    "TJS", "TMT", "TND", "TOP", "TRY", "TTD", "TWD", "TZS", "UAH", "UGX",
+    "USD", "UYU", "UZS", "VES", "VND", "VUV", "WST", "XAF", "XCD", "XOF",
+    "XPF", "YER", "ZAR", "ZMW", "ZWL",
+}
+INJECTION_PATTERN = re.compile(
+    r"(ignore\s+(all\s+)?previous\s+instructions|</?report_json>|system\s*:|assistant\s*:)",
+    re.IGNORECASE,
+)
+
+
+def sanitize_untrusted_text(value: Any, max_len: int = 240) -> str:
+    """Strip control characters and prompt-injection markers from untrusted DB text."""
+    text = str(value or "")
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", text)
+    text = INJECTION_PATTERN.sub("[REDACTED]", text).strip()
+    return text[:max_len]
+
+
+def _sanitize_payload(obj: Any) -> Any:
+    if isinstance(obj, str):
+        return sanitize_untrusted_text(obj, max_len=500)
+    if isinstance(obj, dict):
+        return {k: _sanitize_payload(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_payload(v) for v in obj]
+    return obj
 
 
 def _extract_numbers(text: str) -> set[Decimal]:
@@ -97,10 +139,13 @@ def _is_strictly_grounded(
 
     source_currencies = _extract_source_currencies(source)
     candidate_currencies = {
-    code
-    for code in source_currencies
-    if re.search(rf"\b{re.escape(code)}\b", candidate)
+        code
+        for code in CURRENCY_PATTERN.findall(candidate)
+        if code in ISO_4217_CURRENCIES
     }
+    for sym in CURRENCY_SYMBOL_PATTERN.findall(candidate):
+        if sym in SYMBOL_TO_CODE:
+            candidate_currencies.add(SYMBOL_TO_CODE[sym])
 
     if not candidate_currencies.issubset(source_currencies):
         return (
@@ -187,7 +232,7 @@ def synthesize_grounded_narrative_with_meta(
         or DEFAULT_GROQ_MODEL
     )
 
-    report_json = json.dumps(report, default=str)
+    report_json = json.dumps(_sanitize_payload(dict(report)), default=str)
 
     system_prompt = """
 You are a B2B SaaS Revenue Operations auditor.

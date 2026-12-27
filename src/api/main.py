@@ -1,7 +1,8 @@
-from datetime import date
+from datetime import date, datetime, timezone
 import hmac
 import logging
 import os
+import threading
 import time
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
@@ -11,6 +12,7 @@ from sqlalchemy import text
 
 from src.agents.investigator import build_deterministic_report, record_investigation_audit
 from src.agents.sql_tools import (
+    MAX_ALLOWED_ROWS,
     _execute_parameterized_select,
     fetch_alert_by_id,
     fetch_alerts_rows,
@@ -19,12 +21,19 @@ from src.agents.sql_tools import (
     fetch_reconciliation_rows,
     get_engine_cached,
 )
-from src.detection.anomaly_detector import score_ml_features
+from src.detection.anomaly_detector import (
+    DEFAULT_ARTIFACT_PATH,
+    FEATURE_SCHEMA_VERSION,
+    MODEL_VERSION,
+    is_flagged_refund_anomaly,
+    score_ml_features,
+)
 
 logger = logging.getLogger(__name__)
 app = FastAPI(title="Autonomous Revenue Intelligence API", version="0.3.0")
 
-_ML_CACHE: dict[str, object] = {"ts": 0.0, "df": None}
+_ML_CACHE: dict[str, object] = {"ts": 0.0, "df": None, "key": None}
+_ML_CACHE_LOCK = threading.Lock()
 _ML_CACHE_TTL_SEC = 60.0
 
 VALID_LEAK_TYPES = {
@@ -37,25 +46,64 @@ VALID_LEAK_TYPES = {
 VALID_ALERT_STATUSES = {"open", "acknowledged", "resolved", "false_positive"}
 
 
-def _get_scored_ml_df(allowed: set[int] | None) -> pd.DataFrame:
-    cache_key = f"{os.getenv('ALLOW_ALL_ACCOUNTS', '')}:{os.getenv('ALLOWED_ACCOUNT_IDS', '')}"
-    now = time.monotonic()
-    if (
-        _ML_CACHE["df"] is not None
-        and _ML_CACHE.get("key") == cache_key
-        and (now - float(_ML_CACHE["ts"])) < _ML_CACHE_TTL_SEC
-    ):
-        return _ML_CACHE["df"]  # type: ignore[return-value]
+def _validate_as_of_date(value: str | None) -> str | None:
+    if value is None:
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    try:
+        if len(raw) == 10:
+            parsed_d = date.fromisoformat(raw)
+            return f"{parsed_d.isoformat()}T23:59:59"
+        parsed_dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if parsed_dt.tzinfo is not None:
+            parsed_dt = parsed_dt.astimezone(timezone.utc).replace(tzinfo=None)
+        return parsed_dt.strftime("%Y-%m-%dT%H:%M:%S")
+    except ValueError as exc:
+        raise ValueError(
+            "as_of_date must be a valid ISO date (YYYY-MM-DD) or ISO datetime (YYYY-MM-DDTHH:MM:SS)."
+        ) from exc
 
-    rows = fetch_ml_feature_rows(allowed_account_ids=allowed, max_rows=2000)
-    if not rows:
-        empty_df = pd.DataFrame()
-        _ML_CACHE.update({"ts": now, "key": cache_key, "df": empty_df})
-        return empty_df
 
-    scored = score_ml_features(pd.DataFrame(rows))
-    _ML_CACHE.update({"ts": now, "key": cache_key, "df": scored})
-    return scored
+def _get_scored_ml_df(
+    allowed: set[int] | None,
+    as_of_date: str | None = None,
+) -> pd.DataFrame:
+    if not DEFAULT_ARTIFACT_PATH.exists():
+        raise HTTPException(
+            status_code=503,
+            detail="ML model artifact not found. Run batch training before querying /ml/anomalies.",
+        )
+
+    normalized_as_of = _validate_as_of_date(as_of_date)
+    cache_key = (
+        f"{os.getenv('ALLOW_ALL_ACCOUNTS', '')}:"
+        f"{os.getenv('ALLOWED_ACCOUNT_IDS', '')}:"
+        f"{normalized_as_of or 'latest'}"
+    )
+    with _ML_CACHE_LOCK:
+        now = time.monotonic()
+        if (
+            _ML_CACHE["df"] is not None
+            and _ML_CACHE.get("key") == cache_key
+            and (now - float(_ML_CACHE["ts"])) < _ML_CACHE_TTL_SEC
+        ):
+            return _ML_CACHE["df"]  # type: ignore[return-value]
+
+        rows = fetch_ml_feature_rows(
+            allowed_account_ids=allowed,
+            max_rows=MAX_ALLOWED_ROWS,
+            as_of_date=normalized_as_of,
+        )
+        if not rows:
+            empty_df = pd.DataFrame()
+            _ML_CACHE.update({"ts": time.monotonic(), "key": cache_key, "df": empty_df})
+            return empty_df
+
+        scored = score_ml_features(pd.DataFrame(rows), artifact_path=DEFAULT_ARTIFACT_PATH)
+        _ML_CACHE.update({"ts": time.monotonic(), "key": cache_key, "df": scored})
+        return scored
 
 
 def _validate_billing_month_start(value: str) -> str:
@@ -156,32 +204,51 @@ def reconciliation_summary(
 
 
 @app.get("/ml/anomalies", dependencies=[Depends(require_api_key)])
-def ml_anomalies(limit: int = Query(default=25, ge=1, le=200)):
+def ml_anomalies(
+    limit: int = Query(default=25, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    as_of_date: str | None = Query(default=None),
+):
     allowed = get_authorized_account_ids()
     if allowed is not None and len(allowed) == 0:
         raise HTTPException(status_code=403, detail="No authorized accounts configured.")
-    df = _get_scored_ml_df(allowed)
+    df = _get_scored_ml_df(allowed, as_of_date=as_of_date)
     if df.empty:
-        return {"total_scored_rows": 0, "flagged_count": 0, "anomalies": []}
+        return {
+            "model_version": MODEL_VERSION,
+            "feature_schema_version": FEATURE_SCHEMA_VERSION,
+            "total_scored_rows": 0,
+            "flagged_count": 0,
+            "anomalies": [],
+        }
 
-    flagged = df[
-        (df["total_refund_amount"] > 0)
-        & ((df["is_ml_anomaly"]) | (df["refund_to_billing_ratio"] >= 0.5))
-    ].sort_values("anomaly_score", ascending=False)
+    flagged = df[is_flagged_refund_anomaly(df)].sort_values(
+        ["anomaly_score", "account_id", "billing_month", "currency_code"],
+        ascending=[False, True, True, True],
+        na_position="last",
+    )
+    page = flagged.iloc[offset : offset + limit]
 
     records = [
         {
             "account_id": int(r["account_id"]),
             "segment": r["segment"],
+            "currency_code": str(r.get("currency_code") or "INR"),
             "billing_month": pd.Timestamp(r["billing_month"]).strftime("%Y-%m-%d"),
             "gross_billed_amount": round(float(r["gross_billed_amount"] or 0.0), 2),
             "total_refund_amount": round(float(r["total_refund_amount"] or 0.0), 2),
             "refund_to_billing_ratio": round(float(r["refund_to_billing_ratio"] or 0.0), 4),
             "anomaly_score": round(float(r["anomaly_score"] or 0.0), 4),
+            "score_threshold": round(float(r["score_threshold"] or 0.0), 4),
+            "usage_complete": bool(r["usage_complete"]),
+            "model_version": str(r.get("model_version") or MODEL_VERSION),
+            "feature_schema_version": str(r.get("feature_schema_version") or FEATURE_SCHEMA_VERSION),
         }
-        for _, r in flagged.head(limit).iterrows()
+        for _, r in page.iterrows()
     ]
     return {
+        "model_version": MODEL_VERSION,
+        "feature_schema_version": FEATURE_SCHEMA_VERSION,
         "total_scored_rows": int(len(df)),
         "flagged_count": int(len(flagged)),
         "anomalies": records,

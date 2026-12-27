@@ -1,12 +1,15 @@
 import calendar
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
 import os
 from sqlalchemy import text
 
-from src.agents.narrative_agent import synthesize_grounded_narrative_with_meta
+from src.agents.narrative_agent import sanitize_untrusted_text, synthesize_grounded_narrative_with_meta
 from src.agents.sql_tools import get_account_billing_evidence, get_engine_cached
+
+DETECTOR_NAME = "deterministic_rules"
+DETECTOR_VERSION = "rules-v2"
 
 SINGLE_LEAK_TYPES = (
     "underbilling_overage",
@@ -96,6 +99,106 @@ def _check_usage_completeness(usage: dict, billing_month_start: str) -> tuple[bo
     return is_complete, notes
 
 
+def _parse_ts(val: object) -> datetime | None:
+    if val is None or val == "":
+        return None
+    if isinstance(val, datetime):
+        return val
+    if isinstance(val, date):
+        return datetime(val.year, val.month, val.day)
+    try:
+        return datetime.fromisoformat(str(val).strip().replace("Z", ""))
+    except ValueError:
+        return None
+
+
+def _filter_evidence_as_of(
+    invoices: list[dict],
+    refunds: list[dict],
+    as_of_date: str | None,
+) -> tuple[list[dict], list[dict]]:
+    if not as_of_date:
+        return invoices, refunds
+    cutoff = _parse_ts(as_of_date)
+    if cutoff is None:
+        raise ValueError(f"Invalid as_of_date: {as_of_date}")
+
+    obs_invoices = [
+        inv for inv in invoices
+        if (_parse_ts(inv.get("issued_at")) is None or _parse_ts(inv.get("issued_at")) <= cutoff)
+    ]
+    obs_refunds = []
+    for ref in refunds:
+        status = str(ref.get("status") or "").lower()
+        if status == "processed":
+            ref_ts = _parse_ts(ref.get("refunded_at"))
+            if ref_ts is not None and ref_ts <= cutoff:
+                obs_refunds.append(ref)
+        elif status == "approved":
+            req_ts = _parse_ts(ref.get("requested_at"))
+            if req_ts is not None and req_ts <= cutoff:
+                obs_refunds.append(ref)
+    return obs_invoices, obs_refunds
+
+
+def verify_report_evidence(
+    report: dict,
+    evidence: dict,
+    findings_detail: list[dict],
+) -> dict[str, object]:
+    """Deterministically validate ownership, currency consistency, evidence refs, finding IDs, and exposure sums."""
+    errors: list[str] = []
+    expected_aid = int(report["account_id"])
+    expected_curr = str(report["currency_code"])
+
+    inv_by_id = {inv.get("invoice_id"): inv for inv in (evidence.get("invoices") or []) if inv.get("invoice_id") is not None}
+    ref_by_id = {ref.get("refund_id"): ref for ref in (evidence.get("refunds") or []) if ref.get("refund_id") is not None}
+
+    for inv in evidence.get("invoices") or []:
+        if inv.get("account_id") is not None and int(inv["account_id"]) != expected_aid:
+            errors.append(f"invoice_account_mismatch:{inv.get('invoice_id')}")
+        if inv.get("currency_code") and str(inv["currency_code"]).strip().upper() != expected_curr:
+            errors.append(f"invoice_currency_mismatch:{inv.get('invoice_id')}:{inv.get('currency_code')}")
+
+    seen_ids: set[str] = set()
+    detail_sum = Decimal("0.00")
+    for f in findings_detail:
+        fid = str(f["finding_id"])
+        if fid in seen_ids:
+            errors.append(f"duplicate_finding_id:{fid}")
+        seen_ids.add(fid)
+
+        if int(f.get("account_id", -1)) != expected_aid:
+            errors.append(f"finding_account_mismatch:{fid}")
+        if str(f.get("currency_code", "")).strip().upper() != expected_curr:
+            errors.append(f"finding_currency_mismatch:{fid}")
+
+        f_inv_id = f.get("invoice_id")
+        if f_inv_id is not None and f_inv_id not in inv_by_id:
+            errors.append(f"missing_invoice_evidence:{fid}:{f_inv_id}")
+
+        for ev_ref in f.get("evidence_refs") or []:
+            if isinstance(ev_ref, str) and ev_ref.startswith("invoice:"):
+                ref_id_val = ev_ref.split(":", 1)[1]
+                if not any(str(k) == ref_id_val for k in inv_by_id):
+                    errors.append(f"missing_evidence_ref:{fid}:{ev_ref}")
+            elif isinstance(ev_ref, str) and ev_ref.startswith("refund:"):
+                ref_id_val = ev_ref.split(":", 1)[1]
+                if not any(str(k) == ref_id_val for k in ref_by_id):
+                    errors.append(f"missing_evidence_ref:{fid}:{ev_ref}")
+
+        exp = _to_dec(f.get("computed_exposure"))
+        if exp < Decimal("0"):
+            errors.append(f"negative_exposure:{fid}")
+        detail_sum += exp
+
+    report_exp = _to_dec(report.get("estimated_exposure"))
+    if abs(detail_sum - report_exp) > TOLERANCE:
+        errors.append(f"exposure_sum_mismatch:{detail_sum}!={report_exp}")
+
+    return {"passed": len(errors) == 0, "errors": errors}
+
+
 def _evaluate_single_leak_type(
     leak_type: str,
     billing_month_start: str,
@@ -106,9 +209,43 @@ def _evaluate_single_leak_type(
     payments: list[dict],
     refunds: list[dict],
     currency: str,
-) -> tuple[Decimal, list[str]]:
+    account_id: int = 0,
+    as_of_date: str | None = None,
+    excluded_duplicate_invoice_ids: set[object] | None = None,
+) -> tuple[Decimal, list[str], list[dict]]:
     findings: list[str] = []
+    findings_detail: list[dict] = []
     exposure = Decimal("0.00")
+    detected_at = datetime.now(timezone.utc).isoformat()
+    sub_id = acct.get("subscription_id")
+
+    def _add_detail(
+        inv_id: object,
+        amt: Decimal,
+        evidence_refs: list[str],
+        severity: str = "high",
+        extra_id: object = None,
+    ) -> None:
+        q_amt = _quantize_money(amt)
+        suffix = f":{extra_id}" if extra_id is not None else ""
+        findings_detail.append(
+            {
+                "finding_id": f"{leak_type.upper()}:{account_id}:{billing_month_start}:{inv_id or 'PERIOD'}{suffix}",
+                "account_id": account_id,
+                "invoice_id": inv_id,
+                "subscription_id": sub_id,
+                "leak_type": leak_type,
+                "detector_name": DETECTOR_NAME,
+                "detector_version": DETECTOR_VERSION,
+                "computed_exposure": float(q_amt),
+                "currency_code": currency,
+                "evidence_refs": evidence_refs,
+                "detected_at": detected_at,
+                "observation_cutoff": as_of_date,
+                "severity": severity,
+                "status": "open",
+            }
+        )
 
     inc_seats = int(_to_dec(acct.get("included_seats"), "0"))
     seat_rate = _to_dec(acct.get("extra_seat_price"), "0")
@@ -161,7 +298,9 @@ def _evaluate_single_leak_type(
             if idx > 0:
                 paid_amt = succeeded_by_inv.get(inv_id, Decimal("0"))
                 charge_amt = paid_amt if paid_amt > Decimal("0") else total_amt
-                exposure += _quantize_money(charge_amt)
+                q_charge = _quantize_money(charge_amt)
+                exposure += q_charge
+                _add_detail(inv_id, q_charge, [f"invoice:{inv_id}"])
 
         elif leak_type == "underbilling_overage":
             if idx == 0 and expected_overage > billed_ov + TOLERANCE:
@@ -172,8 +311,11 @@ def _evaluate_single_leak_type(
                     f"expected_overage={currency} {expected_overage:.2f}."
                 )
                 exposure += gap
+                _add_detail(inv_id, gap, [f"invoice:{inv_id}", f"usage:{billing_month_start}"])
 
         elif leak_type == "expired_discount_applied":
+            if excluded_duplicate_invoice_ids and inv_id in excluded_duplicate_invoice_ids:
+                continue
             if disc_amt > Decimal("0") and disc_exp is not None and str(inv.get("issued_at") or "") > str(disc_exp):
                 leak_disc = _quantize_money(disc_amt * tax_mult)
                 findings.append(
@@ -181,6 +323,7 @@ def _evaluate_single_leak_type(
                     f"discount_expires_at={disc_exp}, discount_amount={currency} {disc_amt:.2f}."
                 )
                 exposure += leak_disc
+                _add_detail(inv_id, leak_disc, [f"invoice:{inv_id}"], severity="medium")
 
     if leak_type == "anomalous_refund_spike":
         inv_total = sum(
@@ -192,7 +335,7 @@ def _evaluate_single_leak_type(
         ]
         settled_total = Decimal("0.00")
         approved_pending_total = Decimal("0.00")
-        for ref in matched_refunds:
+        for ref_idx, ref in enumerate(matched_refunds):
             status = str(ref.get("status") or "").lower()
             approver = str(ref.get("approved_by") or "").strip().lower()
             ramt = _quantize_money(_to_dec(ref.get("refund_amount")))
@@ -201,23 +344,31 @@ def _evaluate_single_leak_type(
                 approver in UNVERIFIED_APPROVERS
                 or ratio >= ANOMALOUS_REFUND_RATIO_THRESHOLD
             )
+            safe_reason = sanitize_untrusted_text(ref.get("reason"), max_len=160)
+            ref_id = ref.get("refund_id")
             if status == "processed":
                 if is_anomalous:
                     settled_total += ramt
                     findings.append(
-                        f"Anomalous settled refund {ref.get('refund_id')} (status=processed, ratio={ratio:.2f}) "
-                        f"for {currency} {ramt:.2f} (approved_by={ref.get('approved_by')}, reason={ref.get('reason')})."
+                        f"Anomalous settled refund {ref_id} (status=processed, ratio={ratio:.2f}) "
+                        f"for {currency} {ramt:.2f} (approved_by={ref.get('approved_by')}, reason={safe_reason})."
+                    )
+                    _add_detail(
+                        ref.get("invoice_id"),
+                        ramt,
+                        [f"refund:{ref_id}", f"invoice:{ref.get('invoice_id')}"],
+                        extra_id=ref_id if ref_id is not None else f"IDX{ref_idx}",
                     )
                 else:
                     findings.append(
                         f"Routine refund {ref.get('refund_id')} (status=processed, ratio={ratio:.2f}) "
-                        f"for {currency} {ramt:.2f} (approved_by={ref.get('approved_by')}, reason={ref.get('reason')})."
+                        f"for {currency} {ramt:.2f} (approved_by={ref.get('approved_by')}, reason={safe_reason})."
                     )
             elif status == "approved":
                 approved_pending_total += ramt
                 findings.append(
                     f"Approved refund {ref.get('refund_id')} (status=approved, awaiting settlement) for "
-                    f"{currency} {ramt:.2f} (approved_by={ref.get('approved_by')}, reason={ref.get('reason')})."
+                    f"{currency} {ramt:.2f} (approved_by={ref.get('approved_by')}, reason={safe_reason})."
                 )
         exposure += _quantize_money(settled_total)
         if approved_pending_total > Decimal("0"):
@@ -225,7 +376,7 @@ def _evaluate_single_leak_type(
                 f"Approved but unsettled refund total for {billing_month_start}: {currency} {approved_pending_total:.2f}."
             )
 
-    return _quantize_money(exposure), findings
+    return _quantize_money(exposure), findings, findings_detail
 
 
 def _reconcile_period_payments(
@@ -312,39 +463,34 @@ def record_investigation_audit(report: dict, investigated_by: str = "system") ->
         )
 
 
-def build_deterministic_report(
+def _build_single_currency_report(
     leak_type: str,
     account_id: int,
     billing_month_start: str,
-    persist_audit: bool = False,
-    investigated_by: str = "system",
-) -> dict:
-    if leak_type not in SUPPORTED_LEAK_TYPES:
-        raise ValueError(f"Unsupported leak_type: {leak_type}")
-
-    evidence = get_account_billing_evidence(account_id=account_id, billing_month_start=billing_month_start)
-    acct = evidence["account_context"][0] if evidence.get("account_context") else {}
-    usage = evidence["usage_summary"][0] if evidence.get("usage_summary") else {}
-    invoices = evidence.get("invoices") or []
-    invoice_lines = evidence.get("invoice_lines") or []
-    payments = evidence.get("payments") or []
-    refunds = evidence.get("refunds") or []
-
-    currency = (
-        (invoices[0].get("currency_code") if invoices else None)
-        or acct.get("currency_code")
-        or os.getenv("DEFAULT_CURRENCY", "INR")
-    )
-
-    usage_complete, usage_notes = _check_usage_completeness(usage, billing_month_start)
-
+    acct: dict,
+    usage: dict,
+    invoices: list[dict],
+    invoice_lines: list[dict],
+    payments: list[dict],
+    refunds: list[dict],
+    currency: str,
+    usage_complete: bool,
+    usage_notes: list[str],
+    as_of_date: str | None = None,
+) -> dict[str, object]:
     findings: list[str] = []
+    findings_detail: list[dict] = []
     estimated_exposure = Decimal("0.00")
     breakdown: dict[str, float] = {}
 
     if leak_type == "all":
+        active_sorted = sorted(
+            [i for i in invoices if i.get("status") != "void"],
+            key=lambda x: (str(x.get("issued_at") or ""), int(x.get("invoice_id") or 0)),
+        )
+        duplicate_invoice_ids = {i.get("invoice_id") for i in active_sorted[1:]}
         for lt in SINGLE_LEAK_TYPES:
-            lt_exp, lt_findings = _evaluate_single_leak_type(
+            lt_exp, lt_findings, lt_details = _evaluate_single_leak_type(
                 lt,
                 billing_month_start,
                 acct,
@@ -354,12 +500,16 @@ def build_deterministic_report(
                 payments,
                 refunds,
                 currency,
+                account_id=account_id,
+                as_of_date=as_of_date,
+                excluded_duplicate_invoice_ids=duplicate_invoice_ids if lt == "expired_discount_applied" else None,
             )
             breakdown[lt] = float(_quantize_money(lt_exp))
             estimated_exposure += lt_exp
             findings.extend(f"[{lt}] {item}" for item in lt_findings)
+            findings_detail.extend(lt_details)
     else:
-        estimated_exposure, findings = _evaluate_single_leak_type(
+        estimated_exposure, findings, findings_detail = _evaluate_single_leak_type(
             leak_type,
             billing_month_start,
             acct,
@@ -369,22 +519,26 @@ def build_deterministic_report(
             payments,
             refunds,
             currency,
+            account_id=account_id,
+            as_of_date=as_of_date,
         )
 
     findings.extend(f"[usage_ingestion] {note}" for note in usage_notes)
-
     rounded_exposure = float(_quantize_money(estimated_exposure))
 
     report: dict[str, object] = {
         "leak_type": leak_type,
         "account_id": account_id,
-        "company_name": acct.get("company_name"),
+        "company_name": sanitize_untrusted_text(acct.get("company_name"), max_len=200) if acct.get("company_name") else None,
         "segment": acct.get("segment"),
         "currency_code": currency,
         "billing_month_start": billing_month_start,
+        "observation_cutoff": as_of_date,
+        "detector_version": DETECTOR_VERSION,
         "usage_complete": usage_complete,
         "estimated_exposure": rounded_exposure,
         "evidence_findings": findings,
+        "findings_detail": findings_detail,
         "reconciliation": _reconcile_period_payments(invoices, payments, refunds),
         "raw_counts": {
             "invoices": len(invoices),
@@ -397,6 +551,107 @@ def build_deterministic_report(
     }
     if breakdown:
         report["exposure_breakdown"] = breakdown
+
+    scoped_evidence = {
+        "invoices": invoices,
+        "refunds": refunds,
+        "payments": payments,
+    }
+    report["verification"] = verify_report_evidence(report, scoped_evidence, findings_detail)
+    return report
+
+
+def build_deterministic_report(
+    leak_type: str,
+    account_id: int,
+    billing_month_start: str,
+    persist_audit: bool = False,
+    investigated_by: str = "system",
+    as_of_date: str | None = None,
+    currency_code: str | None = None,
+) -> dict:
+    if leak_type not in SUPPORTED_LEAK_TYPES:
+        raise ValueError(f"Unsupported leak_type: {leak_type}")
+
+    evidence = get_account_billing_evidence(account_id=account_id, billing_month_start=billing_month_start)
+    acct = evidence["account_context"][0] if evidence.get("account_context") else {}
+    usage = evidence["usage_summary"][0] if evidence.get("usage_summary") else {}
+    raw_invoices = evidence.get("invoices") or []
+    invoice_lines = evidence.get("invoice_lines") or []
+    payments = evidence.get("payments") or []
+    raw_refunds = evidence.get("refunds") or []
+
+    invoices, refunds = _filter_evidence_as_of(raw_invoices, raw_refunds, as_of_date)
+    usage_complete, usage_notes = _check_usage_completeness(usage, billing_month_start)
+
+    invoice_currencies = sorted(
+        {str(i.get("currency_code")).strip().upper() for i in invoices if i.get("currency_code")}
+    )
+
+    if currency_code is not None:
+        target_curr = currency_code.strip().upper()
+        curr_invoices = [i for i in invoices if str(i.get("currency_code") or "").strip().upper() == target_curr]
+        curr_inv_ids = {i.get("invoice_id") for i in curr_invoices}
+        curr_lines = [l for l in invoice_lines if l.get("invoice_id") in curr_inv_ids]
+        curr_payments = [p for p in payments if p.get("invoice_id") in curr_inv_ids]
+        curr_refunds = [r for r in refunds if r.get("invoice_id") in curr_inv_ids]
+        report = _build_single_currency_report(
+            leak_type, account_id, billing_month_start, acct, usage,
+            curr_invoices, curr_lines, curr_payments, curr_refunds,
+            target_curr, usage_complete, usage_notes, as_of_date=as_of_date,
+        )
+    elif len(invoice_currencies) > 1:
+        # Never sum across currencies: produce isolated currency-specific summaries
+        currency_summaries: dict[str, dict] = {}
+        all_findings: list[str] = []
+        all_details: list[dict] = []
+        all_verified = True
+        for curr in invoice_currencies:
+            c_inv = [i for i in invoices if str(i.get("currency_code") or "").strip().upper() == curr]
+            c_ids = {i.get("invoice_id") for i in c_inv}
+            c_rep = _build_single_currency_report(
+                leak_type, account_id, billing_month_start, acct, usage,
+                c_inv,
+                [l for l in invoice_lines if l.get("invoice_id") in c_ids],
+                [p for p in payments if p.get("invoice_id") in c_ids],
+                [r for r in refunds if r.get("invoice_id") in c_ids],
+                curr, usage_complete, usage_notes, as_of_date=as_of_date,
+            )
+            currency_summaries[curr] = c_rep
+            all_findings.extend(f"[{curr}] {f}" for f in c_rep["evidence_findings"])
+            all_details.extend(c_rep["findings_detail"])
+            if not c_rep["verification"]["passed"]:
+                all_verified = False
+
+        report = {
+            "leak_type": leak_type,
+            "account_id": account_id,
+            "company_name": sanitize_untrusted_text(acct.get("company_name"), max_len=200) if acct.get("company_name") else None,
+            "segment": acct.get("segment"),
+            "currency_code": "MULTI",
+            "multi_currency": True,
+            "currencies": invoice_currencies,
+            "currency_summaries": currency_summaries,
+            "billing_month_start": billing_month_start,
+            "observation_cutoff": as_of_date,
+            "detector_version": DETECTOR_VERSION,
+            "usage_complete": usage_complete,
+            "estimated_exposure": None,
+            "evidence_findings": all_findings,
+            "findings_detail": all_details,
+            "verification": {"passed": all_verified, "errors": []},
+        }
+    else:
+        single_curr = (
+            invoice_currencies[0]
+            if invoice_currencies
+            else (acct.get("currency_code") or os.getenv("DEFAULT_CURRENCY", "INR"))
+        )
+        report = _build_single_currency_report(
+            leak_type, account_id, billing_month_start, acct, usage,
+            invoices, invoice_lines, payments, refunds,
+            single_curr, usage_complete, usage_notes, as_of_date=as_of_date,
+        )
 
     narrative_meta = synthesize_grounded_narrative_with_meta(report)
     report["executive_summary"] = narrative_meta["narrative"]

@@ -41,13 +41,21 @@ tab_ml, tab_recon, tab_investigate = st.tabs(
 with tab_ml:
     try:
         ml_res = requests.get(f"{API_BASE_URL}/ml/anomalies", params={"limit": 25}, headers=HEADERS, timeout=100)
-        ml_res.raise_for_status()
-        ml_data = ml_res.json()
-        st.caption(
-            f"Flagged {ml_data.get('flagged_count', 0)} account-months out of {ml_data.get('total_scored_rows', 0)} scored rows"
-        )
-        if ml_data.get("anomalies"):
-            st.dataframe(ml_data["anomalies"], use_container_width=True)
+        if ml_res.status_code == 503:
+            st.warning("ML model artifact not found. Run batch training (`python -m src.detection.anomaly_detector`) first.")
+        else:
+            ml_res.raise_for_status()
+            ml_data = ml_res.json()
+            st.caption(
+                f"Flagged {ml_data.get('flagged_count', 0)} account-months out of "
+                f"{ml_data.get('total_scored_rows', 0)} scored rows "
+                f"(model={ml_data.get('model_version', 'unknown')}, "
+                f"schema={ml_data.get('feature_schema_version', 'unknown')})"
+            )
+            if ml_data.get("anomalies"):
+                st.dataframe(ml_data["anomalies"], use_container_width=True)
+            else:
+                st.info("No ML refund anomalies flagged for the current scope.")
     except Exception as exc:
         st.info(f"ML anomaly feed unavailable: {exc}")
 
@@ -102,10 +110,21 @@ with tab_investigate:
             res.raise_for_status()
             report = res.json()
 
-            st.metric(
-                f"Estimated Exposure ({report.get('currency_code', 'INR')})",
-                f"{float(report.get('estimated_exposure_inr', 0)):,.2f}",
-            )
+            if report.get("multi_currency") and report.get("currency_summaries"):
+                st.warning("Multi-currency account-month: exposures are reported separately per currency.")
+                curr_cols = st.columns(len(report["currency_summaries"]))
+                for idx, (curr_code, curr_rep) in enumerate(report["currency_summaries"].items()):
+                    curr_exp = curr_rep.get("estimated_exposure") or 0.0
+                    curr_cols[idx].metric(
+                        f"Estimated Exposure ({curr_code})",
+                        f"{float(curr_exp):,.2f}",
+                    )
+            else:
+                exposure_val = report.get("estimated_exposure", report.get("estimated_exposure_inr", 0)) or 0
+                st.metric(
+                    f"Estimated Exposure ({report.get('currency_code', 'INR')})",
+                    f"{float(exposure_val):,.2f}",
+                )
             if report.get("reconciliation"):
                 st.markdown("**Period Payment Reconciliation**")
                 st.json(report["reconciliation"])

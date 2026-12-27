@@ -1,16 +1,22 @@
 from functools import lru_cache
+import logging
 import os
 import re
+import time
 from urllib.parse import quote_plus
 
 import pandas as pd
 from dotenv import load_dotenv
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import OperationalError, TimeoutError as SATimeoutError
 
 load_dotenv()
 
-MAX_ALLOWED_ROWS = 5000
+logger = logging.getLogger(__name__)
+
+MAX_ALLOWED_ROWS = 25000
+DEFAULT_QUERY_TIMEOUT_SEC = 30
 
 FORBIDDEN_SQL = re.compile(
     r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|EXEC|EXECUTE|MERGE|CREATE|GRANT|DENY|REVOKE|XP_|SP_)\b",
@@ -41,13 +47,40 @@ def get_engine_cached(role: str = "readonly") -> Engine:
         f"mssql+pyodbc://{user}:{password}@{host}:{port}/{db}"
         f"?driver={driver}&TrustServerCertificate=yes"
     )
-    return create_engine(
+    engine = create_engine(
         conn_str,
         pool_pre_ping=True,
         pool_size=5,
         max_overflow=10,
         pool_recycle=1800,
     )
+    _attach_cursor_timeout_listeners(engine)
+    return engine
+
+
+def _attach_cursor_timeout_listeners(engine: Engine) -> None:
+    """Enforce per-query DBAPI cursor.timeout from execution_options without global state."""
+
+    @event.listens_for(engine, "before_cursor_execute", retval=True)
+    def _before_cursor_execute(conn, cursor, statement, parameters, context, executemany):
+        if context is not None:
+            q_timeout = context.execution_options.get("query_timeout")
+            if q_timeout is not None and hasattr(cursor, "timeout"):
+                context._prev_cursor_timeout = getattr(cursor, "timeout", 0)
+                cursor.timeout = int(q_timeout)
+        return statement, parameters
+
+    @event.listens_for(engine, "after_cursor_execute")
+    def _after_cursor_execute(conn, cursor, statement, parameters, context, executemany):
+        if context is not None and hasattr(context, "_prev_cursor_timeout") and hasattr(cursor, "timeout"):
+            cursor.timeout = context._prev_cursor_timeout
+
+    @event.listens_for(engine, "handle_error")
+    def _handle_error(exception_context):
+        ctx = exception_context.execution_context
+        cursor = getattr(ctx, "cursor", None) if ctx is not None else None
+        if ctx is not None and cursor is not None and hasattr(ctx, "_prev_cursor_timeout") and hasattr(cursor, "timeout"):
+            cursor.timeout = ctx._prev_cursor_timeout
 
 
 def get_readonly_engine() -> Engine:
@@ -63,6 +96,8 @@ def _execute_parameterized_select(
     params: dict | None = None,
     max_rows: int = 100,
     role: str = "readonly",
+    order_by: str | None = None,
+    timeout_sec: int = DEFAULT_QUERY_TIMEOUT_SEC,
 ) -> list[dict]:
     cleaned = sql_query.strip().rstrip(";")
     if not re.match(r"^(SELECT|WITH)\b", cleaned, re.IGNORECASE):
@@ -75,11 +110,34 @@ def _execute_parameterized_select(
         raise PermissionError("Access to evaluation schema is restricted.")
 
     limit = min(max(1, int(max_rows)), MAX_ALLOWED_ROWS)
-    final_sql = f"SELECT TOP ({limit}) * FROM ({cleaned}) AS safe_subquery"
+    order_clause = ""
+    if order_by:
+        if not re.fullmatch(r"[A-Za-z0-9_.,\s]+", order_by.strip()):
+            raise ValueError("Invalid ORDER BY clause.")
+        order_clause = f" ORDER BY {order_by.strip()}"
+    final_sql = f"SELECT TOP ({limit}) * FROM ({cleaned}) AS safe_subquery{order_clause}"
 
+    t0 = time.perf_counter()
     engine = get_engine_cached(role=role)
-    with engine.connect() as conn:
-        df = pd.read_sql(text(final_sql), conn, params=params or {})
+    try:
+        with engine.connect() as conn:
+            df = pd.read_sql(
+                text(final_sql).execution_options(query_timeout=int(timeout_sec)),
+                conn,
+                params=params or {},
+            )
+    except (SATimeoutError, OperationalError) as exc:
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        logger.warning(
+            "SQL select failed/timed out after %.1f ms (timeout=%ss, role=%s): %s",
+            elapsed_ms,
+            timeout_sec,
+            role,
+            type(exc).__name__,
+        )
+        raise
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    logger.info("SQL select completed in %.1f ms (rows=%d, role=%s)", elapsed_ms, len(df), role)
     return df.to_dict(orient="records")
 
 
@@ -203,12 +261,25 @@ def get_account_billing_evidence(account_id: int, billing_month_start: str) -> d
     }
 
 
-def fetch_ml_feature_rows(allowed_account_ids: set[int] | None = None, max_rows: int = 2000) -> list[dict]:
+def fetch_ml_feature_rows(
+    allowed_account_ids: set[int] | None = None,
+    max_rows: int = MAX_ALLOWED_ROWS,
+    as_of_date: str | None = None,
+) -> list[dict]:
     clause, params = _account_filter_sql("account_id", allowed_account_ids)
+    if as_of_date is not None:
+        params["as_of_date"] = as_of_date
+        source_sql = (
+            f"SELECT * FROM dbo.fn_account_month_ml_features(CAST(:as_of_date AS DATETIME2(0))) "
+            f"WHERE 1=1 {clause}"
+        )
+    else:
+        source_sql = f"SELECT * FROM dbo.vw_account_month_ml_features WHERE 1=1 {clause}"
     return _execute_parameterized_select(
-        f"SELECT * FROM dbo.vw_account_month_ml_features WHERE 1=1 {clause}",
+        source_sql,
         params=params,
         max_rows=max_rows,
+        order_by="account_id ASC, billing_month ASC, currency_code ASC",
     )
 
 
