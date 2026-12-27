@@ -1,5 +1,3 @@
-Here is an updated `README.md` reflecting the F01–F24 changes—including `invoice_lines`, `leakage_alerts`, `vw_payment_reconciliation`, out-of-sample split `Recall: 1.000` (`FN=0`), strict LLM grounding checks, Streamlit UI integration, and accurate repository layout:
-
 ```markdown
 # Autonomous Revenue Intelligence
 
