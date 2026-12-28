@@ -1,4 +1,3 @@
-```markdown
 # Autonomous Revenue Intelligence
 
 An end-to-end **B2B SaaS Revenue Leakage Detection & Autonomous Investigation Platform** built on **Microsoft SQL Server (MSSQL)**, **Python**, **Classical ML/Statistical Anomaly Detection**, and **Grounded Multi-Agent Orchestration**.
@@ -202,4 +201,3 @@ pytest -q
 
 ```
 
-```
