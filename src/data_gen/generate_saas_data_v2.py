@@ -1,18 +1,4 @@
-"""
-Synthetic Data Generator V2 for Autonomous Revenue Intelligence.
-
-Produces reproducible multi-currency B2B SaaS billing datasets with:
-- Complete relational tables: plans, accounts, subscriptions, subscription_status_history,
-  usage_events, usage_ingestion_history, invoices, invoice_lines, payments, refunds, ground_truth.
-- Realistic occurrence, creation, and processing timestamps (usage + refunds).
-- Hard negatives (legitimate add-on invoices, grace-period discounts, churn refunds,
-  mid-period proration, delayed/pending/failed usage).
-- Hard positives (underbilling, expired discount, duplicate charge, anomalous refunds,
-  and subtle pricing drift not targeted by deterministic rules).
-- Distribution-shift mode for held-out evaluation.
-
-NOTE: Generates in-memory DataFrames only; never writes to the live database.
-"""
+"""Reproducible multi-currency synthetic SaaS dataset generator (v2)."""
 
 from __future__ import annotations
 

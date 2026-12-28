@@ -132,7 +132,10 @@ def test_synthesize_grounded_narrative_blocks_ungrounded_numbers_and_dates(
 
 
 def test_api_validation_and_auth(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.setenv("ALLOW_DEV_API_KEY", "1")
     monkeypatch.setenv("API_KEY", "unit-test-secret")
+    monkeypatch.setenv("ALLOW_ALL_ACCOUNTS", "1")
     client = TestClient(app)
 
     assert client.get("/health").status_code == 200
@@ -191,6 +194,8 @@ def test_live_db_agent_readonly_cannot_read_evaluation():
 
 
 def test_fail_closed_tenant_auth_on_summary_and_investigate(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.setenv("ALLOW_DEV_API_KEY", "1")
     monkeypatch.setenv("API_KEY", "unit-test-secret")
     monkeypatch.delenv("ALLOWED_ACCOUNT_IDS", raising=False)
     monkeypatch.delenv("ALLOW_ALL_ACCOUNTS", raising=False)
@@ -218,19 +223,21 @@ def test_fail_closed_tenant_auth_on_summary_and_investigate(monkeypatch):
 
 
 def test_patch_alert_writes_immutable_history(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.setenv("ALLOW_DEV_API_KEY", "1")
     monkeypatch.setenv("API_KEY", "unit-test-secret")
     monkeypatch.setenv("ALLOWED_ACCOUNT_IDS", "14")
     client = TestClient(app)
 
     mock_conn = MagicMock()
     mock_conn.execute.return_value.rowcount = 1
-    mock_engine = MagicMock()
-    mock_engine.begin.return_value.__enter__.return_value = mock_conn
+    mock_conn.execute.return_value.scalar.return_value = None
 
     with (
         patch("src.api.main.fetch_alert_by_id", return_value={"alert_id": 7, "account_id": 14, "status": "open"}),
-        patch("src.api.main.get_engine_cached", return_value=mock_engine),
+        patch("src.api.main.tenant_connection") as mock_tc,
     ):
+        mock_tc.return_value.__enter__.return_value = mock_conn
         resp = client.patch(
             "/alerts/7",
             headers={"X-API-Key": "unit-test-secret"},
@@ -238,5 +245,10 @@ def test_patch_alert_writes_immutable_history(monkeypatch):
         )
 
     assert resp.status_code == 200
-    assert resp.json() == {"alert_id": 7, "previous_status": "open", "status": "acknowledged"}
-    assert mock_conn.execute.call_count == 2  
+    assert resp.json() == {
+        "alert_id": 7,
+        "previous_status": "open",
+        "status": "acknowledged",
+        "changed_by": "user:0:dev-service@local",
+    }
+    assert mock_conn.execute.call_count == 3

@@ -6,7 +6,7 @@ import os
 from sqlalchemy import text
 
 from src.agents.narrative_agent import sanitize_untrusted_text, synthesize_grounded_narrative_with_meta
-from src.agents.sql_tools import get_account_billing_evidence, get_engine_cached
+from src.agents.sql_tools import get_account_billing_evidence, tenant_connection
 
 DETECTOR_NAME = "deterministic_rules"
 DETECTOR_VERSION = "rules-v2"
@@ -413,54 +413,72 @@ def _reconcile_period_payments(
     }
 
 
-def record_investigation_audit(report: dict, investigated_by: str = "system") -> None:
+def record_investigation_audit(
+    report: dict,
+    investigated_by: str = "system",
+    org_id: int | None = None,
+) -> None:
     """Append an immutable investigation snapshot to dbo.investigation_audit_log."""
-    engine = get_engine_cached(role="readonly")
     prov = report.get("narrative_provenance") or {}
     payload_json = json.dumps(report, default=str)
-    with engine.begin() as conn:
-        conn.execute(
-            text("""
-                INSERT INTO dbo.investigation_audit_log (
-                    account_id,
-                    billing_month_start,
-                    leak_type,
-                    estimated_exposure,
-                    currency_code,
-                    usage_complete,
-                    evidence_count,
-                    narrative_grounded,
-                    narrative_fallback_used,
-                    report_payload_json,
-                    investigated_by
-                ) VALUES (
-                    :account_id,
-                    :billing_month_start,
-                    :leak_type,
-                    :estimated_exposure,
-                    :currency_code,
-                    :usage_complete,
-                    :evidence_count,
-                    :narrative_grounded,
-                    :narrative_fallback_used,
-                    :report_payload_json,
-                    :investigated_by
-                )
-            """),
-            {
-                "account_id": int(report["account_id"]),
-                "billing_month_start": str(report["billing_month_start"])[:10],
-                "leak_type": str(report["leak_type"]),
-                "estimated_exposure": Decimal(str(report.get("estimated_exposure", 0))),
-                "currency_code": str(report.get("currency_code") or "INR"),
-                "usage_complete": 1 if report.get("usage_complete", True) else 0,
-                "evidence_count": len(report.get("evidence_findings") or []),
-                "narrative_grounded": 1 if prov.get("grounded", True) else 0,
-                "narrative_fallback_used": 1 if prov.get("fallback_used", False) else 0,
-                "report_payload_json": payload_json,
-                "investigated_by": investigated_by[:150],
-            },
+    with tenant_connection(
+        role="alert_writer",
+        org_id=org_id,
+        is_system_admin=(org_id is None),
+        commit=True,
+    ) as conn:
+        has_org_col = (
+            conn.execute(text("SELECT COL_LENGTH('dbo.investigation_audit_log', 'org_id')")).scalar()
+            is not None
         )
+        params = {
+            "account_id": int(report["account_id"]),
+            "billing_month_start": str(report["billing_month_start"])[:10],
+            "leak_type": str(report["leak_type"]),
+            "estimated_exposure": Decimal(str(report.get("estimated_exposure") or 0)),
+            "currency_code": str(report.get("currency_code") or "INR"),
+            "usage_complete": 1 if report.get("usage_complete", True) else 0,
+            "evidence_count": len(report.get("evidence_findings") or []),
+            "narrative_grounded": 1 if prov.get("grounded", True) else 0,
+            "narrative_fallback_used": 1 if prov.get("fallback_used", False) else 0,
+            "report_payload_json": payload_json,
+            "investigated_by": investigated_by[:150],
+            "org_id": org_id,
+        }
+        if has_org_col and org_id is not None:
+            conn.execute(
+                text("""
+                    INSERT INTO dbo.investigation_audit_log (
+                        org_id, account_id, billing_month_start, leak_type,
+                        estimated_exposure, currency_code, usage_complete,
+                        evidence_count, narrative_grounded, narrative_fallback_used,
+                        report_payload_json, investigated_by
+                    ) VALUES (
+                        :org_id, :account_id, :billing_month_start, :leak_type,
+                        :estimated_exposure, :currency_code, :usage_complete,
+                        :evidence_count, :narrative_grounded, :narrative_fallback_used,
+                        :report_payload_json, :investigated_by
+                    )
+                """),
+                params,
+            )
+        else:
+            conn.execute(
+                text("""
+                    INSERT INTO dbo.investigation_audit_log (
+                        account_id, billing_month_start, leak_type,
+                        estimated_exposure, currency_code, usage_complete,
+                        evidence_count, narrative_grounded, narrative_fallback_used,
+                        report_payload_json, investigated_by
+                    ) VALUES (
+                        :account_id, :billing_month_start, :leak_type,
+                        :estimated_exposure, :currency_code, :usage_complete,
+                        :evidence_count, :narrative_grounded, :narrative_fallback_used,
+                        :report_payload_json, :investigated_by
+                    )
+                """),
+                params,
+            )
 
 
 def _build_single_currency_report(
@@ -569,11 +587,16 @@ def build_deterministic_report(
     investigated_by: str = "system",
     as_of_date: str | None = None,
     currency_code: str | None = None,
+    org_id: int | None = None,
 ) -> dict:
     if leak_type not in SUPPORTED_LEAK_TYPES:
         raise ValueError(f"Unsupported leak_type: {leak_type}")
 
-    evidence = get_account_billing_evidence(account_id=account_id, billing_month_start=billing_month_start)
+    evidence = (
+        get_account_billing_evidence(account_id=account_id, billing_month_start=billing_month_start, org_id=org_id)
+        if org_id is not None
+        else get_account_billing_evidence(account_id=account_id, billing_month_start=billing_month_start)
+    )
     acct = evidence["account_context"][0] if evidence.get("account_context") else {}
     usage = evidence["usage_summary"][0] if evidence.get("usage_summary") else {}
     raw_invoices = evidence.get("invoices") or []

@@ -490,6 +490,8 @@ def test_dbapi_cursor_timeout_is_set_and_restored():
 
 
 def test_api_invalid_as_of_date_pagination_and_concurrent_cache(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.setenv("ALLOW_DEV_API_KEY", "1")
     monkeypatch.setenv("API_KEY", "unit-test-secret")
     monkeypatch.setenv("ALLOW_ALL_ACCOUNTS", "1")
     client = TestClient(app)

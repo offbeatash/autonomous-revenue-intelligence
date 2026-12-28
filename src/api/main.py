@@ -1,10 +1,9 @@
 from datetime import date, datetime, timezone
-import hmac
 import logging
 import os
 import threading
 import time
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 import pandas as pd
 from pydantic import BaseModel, Field, field_validator
@@ -13,13 +12,26 @@ from sqlalchemy import text
 from src.agents.investigator import build_deterministic_report, record_investigation_audit
 from src.agents.sql_tools import (
     MAX_ALLOWED_ROWS,
-    _execute_parameterized_select,
     fetch_alert_by_id,
+    fetch_alert_history_rows,
     fetch_alerts_rows,
     fetch_leak_summary_metrics,
     fetch_ml_feature_rows,
     fetch_reconciliation_rows,
-    get_engine_cached,
+    tenant_connection,
+    verify_account_in_org,
+)
+from src.auth.security import (
+    AuthContext,
+    add_organization_member,
+    authenticate_user,
+    create_access_token,
+    get_current_context,
+    issue_refresh_token,
+    register_user_and_org,
+    require_roles,
+    revoke_refresh_token,
+    rotate_refresh_token,
 )
 from src.detection.anomaly_detector import (
     DEFAULT_ARTIFACT_PATH,
@@ -30,7 +42,7 @@ from src.detection.anomaly_detector import (
 )
 
 logger = logging.getLogger(__name__)
-app = FastAPI(title="Autonomous Revenue Intelligence API", version="0.3.0")
+app = FastAPI(title="Autonomous Revenue Intelligence API", version="1.3.0")
 
 _ML_CACHE: dict[str, object] = {"ts": 0.0, "df": None, "key": None}
 _ML_CACHE_LOCK = threading.Lock()
@@ -66,46 +78,6 @@ def _validate_as_of_date(value: str | None) -> str | None:
         ) from exc
 
 
-def _get_scored_ml_df(
-    allowed: set[int] | None,
-    as_of_date: str | None = None,
-) -> pd.DataFrame:
-    if not DEFAULT_ARTIFACT_PATH.exists():
-        raise HTTPException(
-            status_code=503,
-            detail="ML model artifact not found. Run batch training before querying /ml/anomalies.",
-        )
-
-    normalized_as_of = _validate_as_of_date(as_of_date)
-    cache_key = (
-        f"{os.getenv('ALLOW_ALL_ACCOUNTS', '')}:"
-        f"{os.getenv('ALLOWED_ACCOUNT_IDS', '')}:"
-        f"{normalized_as_of or 'latest'}"
-    )
-    with _ML_CACHE_LOCK:
-        now = time.monotonic()
-        if (
-            _ML_CACHE["df"] is not None
-            and _ML_CACHE.get("key") == cache_key
-            and (now - float(_ML_CACHE["ts"])) < _ML_CACHE_TTL_SEC
-        ):
-            return _ML_CACHE["df"]  # type: ignore[return-value]
-
-        rows = fetch_ml_feature_rows(
-            allowed_account_ids=allowed,
-            max_rows=MAX_ALLOWED_ROWS,
-            as_of_date=normalized_as_of,
-        )
-        if not rows:
-            empty_df = pd.DataFrame()
-            _ML_CACHE.update({"ts": time.monotonic(), "key": cache_key, "df": empty_df})
-            return empty_df
-
-        scored = score_ml_features(pd.DataFrame(rows), artifact_path=DEFAULT_ARTIFACT_PATH)
-        _ML_CACHE.update({"ts": time.monotonic(), "key": cache_key, "df": scored})
-        return scored
-
-
 def _validate_billing_month_start(value: str) -> str:
     try:
         parsed = date.fromisoformat(value.strip())
@@ -132,39 +104,106 @@ def unhandled_error_handler(_: Request, exc: Exception):
     return JSONResponse(status_code=500, content={"detail": "Internal server error."})
 
 
-def require_api_key(x_api_key: str | None = Header(default=None, alias="X-API-Key")) -> None:
-    expected_key = os.getenv("API_KEY", "").strip()
-    if not expected_key:
-        raise HTTPException(status_code=503, detail="API_KEY is not configured on the server.")
-    if not x_api_key or not hmac.compare_digest(x_api_key, expected_key):
-        raise HTTPException(status_code=401, detail="Invalid or missing API key.")
+def _actor_label(ctx: AuthContext) -> str:
+    return f"user:{ctx.user_id}:{ctx.email}"[:150]
 
 
-def get_authorized_account_ids() -> set[int] | None:
-    if os.getenv("ALLOW_ALL_ACCOUNTS", "").strip() == "1":
-        return None
-    raw_allowed = os.getenv("ALLOWED_ACCOUNT_IDS", "").strip()
-    if not raw_allowed:
-        return set()
-    return {int(item.strip()) for item in raw_allowed.split(",") if item.strip().isdigit()}
+def get_authorized_account_ids(ctx: AuthContext) -> set[int] | None:
+    """In dev_api_key mode, optionally restrict by ALLOWED_ACCOUNT_IDS; JWT mode scopes by ctx.org_id."""
+    if ctx.auth_method == "dev_api_key":
+        if os.getenv("ALLOW_ALL_ACCOUNTS", "").strip() == "1":
+            return None
+        raw_allowed = os.getenv("ALLOWED_ACCOUNT_IDS", "").strip()
+        if not raw_allowed:
+            return set()
+        return {int(part.strip()) for part in raw_allowed.split(",") if part.strip()}
+    return None
 
 
-def authorize_account_access(account_id: int) -> None:
-    allowed = get_authorized_account_ids()
-    if allowed is None:
-        return
-    if int(account_id) not in allowed:
-        raise HTTPException(status_code=403, detail="Not authorized for this account_id.")
+def _authorize_account_access(account_id: int, ctx: AuthContext) -> None:
+    allowed = get_authorized_account_ids(ctx)
+    if allowed is not None and account_id not in allowed:
+        raise HTTPException(status_code=403, detail="Account access denied.")
+    if ctx.auth_method == "jwt":
+        if not verify_account_in_org(account_id=account_id, org_id=ctx.org_id):
+            raise HTTPException(status_code=403, detail="Account does not belong to your organization.")
+
+
+def _get_scored_ml_df(
+    ctx: AuthContext,
+    as_of_date: str | None = None,
+) -> pd.DataFrame:
+    if not DEFAULT_ARTIFACT_PATH.exists():
+        raise HTTPException(
+            status_code=503,
+            detail="ML model artifact not found. Run batch training before querying /ml/anomalies.",
+        )
+
+    normalized_as_of = _validate_as_of_date(as_of_date)
+    allowed = get_authorized_account_ids(ctx)
+    cache_key = (
+        f"org={ctx.org_id}:"
+        f"allow={sorted(allowed) if allowed is not None else 'org_all'}:"
+        f"{normalized_as_of or 'latest'}"
+    )
+    with _ML_CACHE_LOCK:
+        now = time.monotonic()
+        if (
+            _ML_CACHE["df"] is not None
+            and _ML_CACHE.get("key") == cache_key
+            and (now - float(_ML_CACHE["ts"])) < _ML_CACHE_TTL_SEC
+        ):
+            return _ML_CACHE["df"]  # type: ignore[return-value]
+
+        rows = fetch_ml_feature_rows(
+            allowed_account_ids=allowed,
+            max_rows=MAX_ALLOWED_ROWS,
+            as_of_date=normalized_as_of,
+            org_id=ctx.org_id,
+            allow_unrestricted=(ctx.auth_method == "jwt" or os.getenv("ALLOW_ALL_ACCOUNTS", "").strip() == "1"),
+        )
+        if not rows:
+            empty_df = pd.DataFrame()
+            _ML_CACHE.update({"ts": time.monotonic(), "key": cache_key, "df": empty_df})
+            return empty_df
+
+        scored = score_ml_features(pd.DataFrame(rows), artifact_path=DEFAULT_ARTIFACT_PATH)
+        _ML_CACHE.update({"ts": time.monotonic(), "key": cache_key, "df": scored})
+        return scored
+
+
+class RegisterRequest(BaseModel):
+    email: str
+    password: str
+    org_name: str = Field(..., min_length=2, max_length=200)
+    full_name: str | None = Field(default=None, max_length=200)
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+    org_id: int | None = Field(default=None, gt=0)
+
+
+class RefreshRequest(BaseModel):
+    refresh_token: str = Field(..., min_length=16)
+
+
+class AddMemberRequest(BaseModel):
+    email: str
+    password: str
+    role: str = Field(..., pattern="^(admin|analyst|viewer)$")
+    full_name: str | None = Field(default=None, max_length=200)
 
 
 class InvestigationRequest(BaseModel):
-    leak_type: str
-    account_id: int = Field(gt=0)
+    leak_type: str = Field(..., description="One of: all, underbilling_overage, expired_discount_applied, duplicate_invoice_charge, anomalous_refund_spike")
+    account_id: int = Field(..., gt=0)
     billing_month_start: str
 
     @field_validator("billing_month_start")
     @classmethod
-    def check_billing_month(cls, v: str) -> str:
+    def check_month_start(cls, v: str) -> str:
         return _validate_billing_month_start(v)
 
 
@@ -179,40 +218,136 @@ def health():
     return {"status": "ok"}
 
 
-@app.get("/leaks/summary", dependencies=[Depends(require_api_key)])
-def leaks_summary():
-    allowed = get_authorized_account_ids()
+@app.post("/auth/register", status_code=201)
+def auth_register(req: RegisterRequest):
+    app_env = os.getenv("APP_ENV", "development").strip().lower()
+    default_reg = "0" if app_env == "production" else "1"
+    if os.getenv("ALLOW_PUBLIC_REGISTRATION", default_reg).strip() != "1":
+        raise HTTPException(
+            status_code=403,
+            detail="Public registration is disabled. Contact an organization administrator.",
+        )
+    ctx = register_user_and_org(
+        email=req.email,
+        password=req.password,
+        org_name=req.org_name,
+        full_name=req.full_name,
+    )
+    access_token = create_access_token(ctx)
+    refresh_token = issue_refresh_token(ctx)
+    return {
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "token_type": "bearer",
+        "user_id": ctx.user_id,
+        "email": ctx.email,
+        "org_id": ctx.org_id,
+        "role": ctx.role,
+    }
+
+
+@app.post("/auth/login")
+def auth_login(req: LoginRequest):
+    ctx = authenticate_user(email=req.email, password=req.password, org_id=req.org_id)
+    access_token = create_access_token(ctx)
+    refresh_token = issue_refresh_token(ctx)
+    return {
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "token_type": "bearer",
+        "user_id": ctx.user_id,
+        "email": ctx.email,
+        "org_id": ctx.org_id,
+        "role": ctx.role,
+    }
+
+
+@app.post("/auth/refresh")
+def auth_refresh(req: RefreshRequest):
+    ctx, new_refresh = rotate_refresh_token(req.refresh_token)
+    access_token = create_access_token(ctx)
+    return {
+        "access_token": access_token,
+        "refresh_token": new_refresh,
+        "token_type": "bearer",
+        "org_id": ctx.org_id,
+        "role": ctx.role,
+    }
+
+
+@app.post("/auth/logout")
+def auth_logout(req: RefreshRequest):
+    revoke_refresh_token(req.refresh_token)
+    return {"status": "revoked"}
+
+
+@app.get("/auth/me")
+def auth_me(ctx: AuthContext = Depends(get_current_context)):
+    return {
+        "user_id": ctx.user_id,
+        "email": ctx.email,
+        "org_id": ctx.org_id,
+        "role": ctx.role,
+        "auth_method": ctx.auth_method,
+    }
+
+
+@app.post("/orgs/members", status_code=201)
+def create_org_member(
+    req: AddMemberRequest,
+    ctx: AuthContext = Depends(require_roles("admin")),
+):
+    return add_organization_member(
+        org_id=ctx.org_id,
+        email=req.email,
+        password=req.password,
+        role=req.role,
+        full_name=req.full_name,
+    )
+
+
+@app.get("/leaks/summary")
+def leaks_summary(ctx: AuthContext = Depends(require_roles("admin", "analyst", "viewer"))):
+    allowed = get_authorized_account_ids(ctx)
     if allowed is not None and len(allowed) == 0:
         raise HTTPException(status_code=403, detail="No authorized accounts configured.")
-    return fetch_leak_summary_metrics(allowed_account_ids=allowed)
+    return fetch_leak_summary_metrics(
+        allowed_account_ids=allowed,
+        org_id=ctx.org_id,
+        allow_unrestricted=(ctx.auth_method == "jwt" or os.getenv("ALLOW_ALL_ACCOUNTS", "").strip() == "1"),
+    )
 
 
-@app.get("/reconciliation", dependencies=[Depends(require_api_key)])
+@app.get("/reconciliation")
 def reconciliation_summary(
     only_discrepancies: bool = Query(default=True),
     limit: int = Query(default=50, ge=1, le=500),
+    ctx: AuthContext = Depends(require_roles("admin", "analyst", "viewer")),
 ):
-    allowed = get_authorized_account_ids()
+    allowed = get_authorized_account_ids(ctx)
     if allowed is not None and len(allowed) == 0:
         raise HTTPException(status_code=403, detail="No authorized accounts configured.")
     rows = fetch_reconciliation_rows(
         only_discrepancies=only_discrepancies,
         allowed_account_ids=allowed,
         max_rows=limit,
+        org_id=ctx.org_id,
+        allow_unrestricted=(ctx.auth_method == "jwt" or os.getenv("ALLOW_ALL_ACCOUNTS", "").strip() == "1"),
     )
     return {"count": len(rows), "items": rows}
 
 
-@app.get("/ml/anomalies", dependencies=[Depends(require_api_key)])
+@app.get("/ml/anomalies")
 def ml_anomalies(
     limit: int = Query(default=25, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     as_of_date: str | None = Query(default=None),
+    ctx: AuthContext = Depends(require_roles("admin", "analyst", "viewer")),
 ):
-    allowed = get_authorized_account_ids()
+    allowed = get_authorized_account_ids(ctx)
     if allowed is not None and len(allowed) == 0:
         raise HTTPException(status_code=403, detail="No authorized accounts configured.")
-    df = _get_scored_ml_df(allowed, as_of_date=as_of_date)
+    df = _get_scored_ml_df(ctx, as_of_date=as_of_date)
     if df.empty:
         return {
             "model_version": MODEL_VERSION,
@@ -255,52 +390,60 @@ def ml_anomalies(
     }
 
 
-@app.get("/alerts", dependencies=[Depends(require_api_key)])
-def list_alerts(status: str | None = Query(default=None), limit: int = Query(default=50, ge=1, le=500)):
+@app.get("/alerts")
+def list_alerts(
+    status: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=500),
+    ctx: AuthContext = Depends(require_roles("admin", "analyst", "viewer")),
+):
     if status and status not in VALID_ALERT_STATUSES:
         raise HTTPException(status_code=400, detail="Invalid alert status.")
-    allowed = get_authorized_account_ids()
+    allowed = get_authorized_account_ids(ctx)
     if allowed is not None and len(allowed) == 0:
         raise HTTPException(status_code=403, detail="No authorized accounts configured.")
-    rows = fetch_alerts_rows(status=status, allowed_account_ids=allowed, max_rows=limit)
+    rows = fetch_alerts_rows(
+        status=status,
+        allowed_account_ids=allowed,
+        max_rows=limit,
+        org_id=ctx.org_id,
+        allow_unrestricted=(ctx.auth_method == "jwt" or os.getenv("ALLOW_ALL_ACCOUNTS", "").strip() == "1"),
+    )
     return {"count": len(rows), "alerts": rows}
 
 
-@app.get("/alerts/{alert_id}/history", dependencies=[Depends(require_api_key)])
-def get_alert_history(alert_id: int, limit: int = Query(default=50, ge=1, le=200)):
-    existing = fetch_alert_by_id(alert_id)
+@app.get("/alerts/{alert_id}/history")
+def get_alert_history(
+    alert_id: int,
+    limit: int = Query(default=50, ge=1, le=200),
+    ctx: AuthContext = Depends(require_roles("admin", "analyst", "viewer")),
+):
+    existing = fetch_alert_by_id(alert_id, org_id=ctx.org_id)
     if existing is None:
         raise HTTPException(status_code=404, detail="Alert not found.")
-    authorize_account_access(int(existing["account_id"]))
+    _authorize_account_access(int(existing["account_id"]), ctx)
 
-    rows = _execute_parameterized_select(
-        """
-        SELECT history_id, alert_id, account_id, previous_status, new_status,
-               assigned_to, resolution_notes, changed_by, changed_at
-        FROM dbo.leakage_alert_history
-        WHERE alert_id = :aid
-        ORDER BY history_id DESC
-        """,
-        params={"aid": int(alert_id)},
-        max_rows=limit,
-    )
+    rows = fetch_alert_history_rows(alert_id=alert_id, org_id=ctx.org_id, max_rows=limit)
     return {"alert_id": alert_id, "count": len(rows), "history": rows}
 
 
-@app.patch("/alerts/{alert_id}", dependencies=[Depends(require_api_key)])
-def update_alert(alert_id: int, req: AlertUpdateRequest):
+@app.patch("/alerts/{alert_id}")
+def update_alert(
+    alert_id: int,
+    req: AlertUpdateRequest,
+    ctx: AuthContext = Depends(require_roles("admin", "analyst")),
+):
     if req.status not in VALID_ALERT_STATUSES:
         raise HTTPException(status_code=400, detail="Invalid alert status.")
 
-    existing = fetch_alert_by_id(alert_id)
+    existing = fetch_alert_by_id(alert_id, org_id=ctx.org_id)
     if existing is None:
         raise HTTPException(status_code=404, detail="Alert not found.")
     account_id = int(existing["account_id"])
     previous_status = str(existing.get("status") or "")
-    authorize_account_access(account_id)
+    _authorize_account_access(account_id, ctx)
 
-    writer_engine = get_engine_cached(role="alert_writer")
-    with writer_engine.begin() as conn:
+    actor = _actor_label(ctx)
+    with tenant_connection(role="alert_writer", org_id=ctx.org_id, commit=True) as conn:
         res = conn.execute(
             text("""
                 UPDATE dbo.leakage_alerts
@@ -320,58 +463,101 @@ def update_alert(alert_id: int, req: AlertUpdateRequest):
         if res.rowcount == 0:
             raise HTTPException(status_code=404, detail="Alert not found.")
 
-        conn.execute(
-            text("""
-                INSERT INTO dbo.leakage_alert_history (
-                    alert_id, account_id, previous_status, new_status,
-                    assigned_to, resolution_notes, changed_by
-                ) VALUES (
-                    :aid, :account_id, :prev_st, :new_st,
-                    :assigned_to, :notes, :changed_by
-                )
-            """),
-            {
-                "aid": int(alert_id),
-                "account_id": account_id,
-                "prev_st": previous_status,
-                "new_st": req.status,
-                "assigned_to": req.assigned_to,
-                "notes": req.resolution_notes,
-                "changed_by": req.assigned_to or "api_user",
-            },
+        has_org_col = (
+            conn.execute(text("SELECT COL_LENGTH('dbo.leakage_alert_history', 'org_id')")).scalar()
+            is not None
         )
+        if has_org_col:
+            conn.execute(
+                text("""
+                    INSERT INTO dbo.leakage_alert_history (
+                        org_id, alert_id, account_id, previous_status, new_status,
+                        assigned_to, resolution_notes, changed_by
+                    ) VALUES (
+                        :org_id, :aid, :account_id, :prev_st, :new_st,
+                        :assigned_to, :notes, :changed_by
+                    )
+                """),
+                {
+                    "org_id": ctx.org_id,
+                    "aid": int(alert_id),
+                    "account_id": account_id,
+                    "prev_st": previous_status,
+                    "new_st": req.status,
+                    "assigned_to": req.assigned_to,
+                    "notes": req.resolution_notes,
+                    "changed_by": actor,
+                },
+            )
+        else:
+            conn.execute(
+                text("""
+                    INSERT INTO dbo.leakage_alert_history (
+                        alert_id, account_id, previous_status, new_status,
+                        assigned_to, resolution_notes, changed_by
+                    ) VALUES (
+                        :aid, :account_id, :prev_st, :new_st,
+                        :assigned_to, :notes, :changed_by
+                    )
+                """),
+                {
+                    "aid": int(alert_id),
+                    "account_id": account_id,
+                    "prev_st": previous_status,
+                    "new_st": req.status,
+                    "assigned_to": req.assigned_to,
+                    "notes": req.resolution_notes,
+                    "changed_by": actor,
+                },
+            )
 
-    return {"alert_id": alert_id, "previous_status": previous_status, "status": req.status}
+    return {
+        "alert_id": alert_id,
+        "previous_status": previous_status,
+        "status": req.status,
+        "changed_by": actor,
+    }
 
 
-@app.post("/investigate", dependencies=[Depends(require_api_key)])
-def investigate(req: InvestigationRequest):
+@app.post("/investigate")
+def investigate(
+    req: InvestigationRequest,
+    ctx: AuthContext = Depends(require_roles("admin", "analyst")),
+):
     if req.leak_type not in VALID_LEAK_TYPES:
         raise HTTPException(status_code=400, detail="Unsupported leak_type")
-    authorize_account_access(req.account_id)
+    _authorize_account_access(req.account_id, ctx)
+
     report = build_deterministic_report(
         leak_type=req.leak_type,
         account_id=req.account_id,
         billing_month_start=req.billing_month_start,
+        org_id=ctx.org_id if ctx.auth_method == "jwt" else None,
     )
-    if os.getenv("PERSIST_INVESTIGATION_AUDIT", "1").strip() == "1":
-        try:
-            record_investigation_audit(report, investigated_by="api_user")
-        except Exception as exc:
-            logger.warning("Skipped investigation audit log persistence: %s", exc)
+    app_env = os.getenv("APP_ENV", "development").strip().lower()
+    must_persist = app_env == "production" or os.getenv("PERSIST_INVESTIGATION_AUDIT", "1").strip() == "1"
+    if must_persist:
+        # Mandatory audit persistence: never swallow failures and claim success
+        record_investigation_audit(
+            report,
+            investigated_by=_actor_label(ctx),
+            org_id=ctx.org_id,
+        )
     return report
 
 
-@app.get("/investigate/account", dependencies=[Depends(require_api_key)])
+@app.get("/investigate/account")
 def investigate_account_get(
     leak_type: str = Query(...),
     account_id: int = Query(..., gt=0),
     billing_month_start: str = Query(...),
+    ctx: AuthContext = Depends(require_roles("admin", "analyst")),
 ):
     return investigate(
         InvestigationRequest(
             leak_type=leak_type,
             account_id=account_id,
             billing_month_start=billing_month_start,
-        )
+        ),
+        ctx=ctx,
     )

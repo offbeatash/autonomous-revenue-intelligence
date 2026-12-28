@@ -450,6 +450,8 @@ def test_mssql_e2e_pipeline_and_api_parity(isolated_mssql_db, tmp_path: Path, mo
         for _, r in batch_flagged.iterrows()
     }
 
+    monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.setenv("ALLOW_DEV_API_KEY", "1")
     monkeypatch.setenv("API_KEY", "e2e-secret")
     monkeypatch.setenv("ALLOW_ALL_ACCOUNTS", "1")
     _ML_CACHE.update({"ts": 0.0, "df": None, "key": None})
@@ -464,3 +466,397 @@ def test_mssql_e2e_pipeline_and_api_parity(isolated_mssql_db, tmp_path: Path, mo
     api_items = resp.json()["anomalies"]
     api_keys = {(x["account_id"], x["billing_month"], x["currency_code"]) for x in api_items}
     assert api_keys == batch_keys
+
+
+def test_mssql_auth_rls_and_cross_tenant_isolation(isolated_mssql_db, monkeypatch):
+    monkeypatch.setenv("JWT_SECRET_KEY", "integration-test-jwt-secret-key-at-least-32-bytes")
+    with isolated_mssql_db.connect() as conn:
+        _exec_sql_script(conn, Path("database/06_schema_v1_3_auth_and_tenancy.sql"), TEST_DB_NAME)
+        # Idempotent 2nd execution of 06
+        _exec_sql_script(conn, Path("database/06_schema_v1_3_auth_and_tenancy.sql"), TEST_DB_NAME)
+
+        v13 = conn.execute(text("SELECT COUNT(*) FROM dbo.schema_migrations WHERE version = '1.3'")).scalar()
+        assert v13 == 1
+
+    # Point sql_tools.get_engine_cached to isolated_mssql_db for API + auth calls
+    with (
+        patch("src.auth.security.get_engine_cached", return_value=isolated_mssql_db),
+        patch("src.agents.sql_tools.get_engine_cached", return_value=isolated_mssql_db),
+    ):
+        client = TestClient(app)
+
+        # Register Org A and Org B
+        reg_a = client.post(
+            "/auth/register",
+            json={"email": "admin_a@orga.com", "password": "PasswordA!2026", "org_name": "Org Alpha"},
+        )
+        assert reg_a.status_code == 201
+        tok_a = reg_a.json()["access_token"]
+        ref_a = reg_a.json()["refresh_token"]
+        org_a = reg_a.json()["org_id"]
+
+        # Duplicate registration fails with 409
+        dup_a = client.post(
+            "/auth/register",
+            json={"email": "admin_a@orga.com", "password": "PasswordA!2026", "org_name": "Org Alpha 2"},
+        )
+        assert dup_a.status_code == 409
+
+        reg_b = client.post(
+            "/auth/register",
+            json={"email": "admin_b@orgb.com", "password": "PasswordB!2026", "org_name": "Org Beta"},
+        )
+        assert reg_b.status_code == 201
+        tok_b = reg_b.json()["access_token"]
+        org_b = reg_b.json()["org_id"]
+
+        # Refresh rotation + replay detection
+        ref_resp = client.post("/auth/refresh", json={"refresh_token": ref_a})
+        assert ref_resp.status_code == 200
+        new_ref_a = ref_resp.json()["refresh_token"]
+        assert new_ref_a != ref_a
+
+        # Replay of old ref_a must fail with 401 and revoke session
+        replay_resp = client.post("/auth/refresh", json={"refresh_token": ref_a})
+        assert replay_resp.status_code == 401
+        revoked_new = client.post("/auth/refresh", json={"refresh_token": new_ref_a})
+        assert revoked_new.status_code == 401
+
+        # Create one account + alert in Org A and one account + alert in Org B
+        with isolated_mssql_db.connect() as conn:
+            conn.execute(text("EXEC sys.sp_set_session_context @key = N'is_system_admin', @value = 1"))
+            acct_a = conn.execute(
+                text("INSERT INTO dbo.accounts (org_id, company_name, segment, country, status) OUTPUT INSERTED.account_id VALUES (:oid, 'Alpha Co', 'SMB', 'INR', 'active')"),
+                {"oid": org_a},
+            ).scalar_one()
+            acct_b = conn.execute(
+                text("INSERT INTO dbo.accounts (org_id, company_name, segment, country, status) OUTPUT INSERTED.account_id VALUES (:oid, 'Beta Co', 'SMB', 'INR', 'active')"),
+                {"oid": org_b},
+            ).scalar_one()
+            alert_b = conn.execute(
+                text(
+                    """
+                    INSERT INTO dbo.leakage_alerts (org_id, scenario_key, leak_type, account_id, billing_month_start, detection_source, estimated_exposure, currency_code, status)
+                    OUTPUT INSERTED.alert_id
+                    VALUES (:oid, 'ISO_B_1', 'underbilling_overage', :aid, '2026-09-01', 'deterministic_sql', 500.0, 'INR', 'open')
+                    """
+                ),
+                {"oid": org_b, "aid": acct_b},
+            ).scalar_one()
+            conn.execute(text("EXEC sys.sp_set_session_context @key = N'is_system_admin', @value = NULL"))
+
+        hdr_a = {"Authorization": f"Bearer {tok_a}"}
+        hdr_b = {"Authorization": f"Bearer {tok_b}"}
+
+        # Cross-tenant isolation: Org A cannot investigate, read alerts, or patch alerts of Org B
+        assert client.post(
+            "/investigate",
+            headers=hdr_a,
+            json={"leak_type": "all", "account_id": acct_b, "billing_month_start": "2026-09-01"},
+        ).status_code == 403
+        assert client.patch(
+            f"/alerts/{alert_b}",
+            headers=hdr_a,
+            json={"status": "acknowledged"},
+        ).status_code == 404
+        assert client.get(f"/alerts/{alert_b}/history", headers=hdr_a).status_code == 404
+
+        # Org B CAN patch its own alert and read its own alert history
+        patch_b = client.patch(f"/alerts/{alert_b}", headers=hdr_b, json={"status": "acknowledged"})
+        assert patch_b.status_code == 200
+        hist_b = client.get(f"/alerts/{alert_b}/history", headers=hdr_b)
+        assert hist_b.status_code == 200
+        assert hist_b.json()["count"] == 1
+
+        # Org A CAN investigate its own account end-to-end under SQL Server RLS
+        inv_a = client.post(
+            "/investigate",
+            headers=hdr_a,
+            json={"leak_type": "all", "account_id": acct_a, "billing_month_start": "2026-09-01"},
+        )
+        assert inv_a.status_code == 200
+        assert inv_a.json()["account_id"] == acct_a
+
+        # Verify SQL Server RLS on non-privileged principals (sa/db_owner bypasses RLS for ETL/migrations)
+        # Create real least-privilege database users in RevenueIntelligenceDB_Test:
+        # 1) test_agent_ro (SELECT on dbo + explicit DENYs from 06)
+        # 2) test_alert_wr (SELECT/INSERT/UPDATE on leakage_alerts/history + explicit DENYs from 06)
+        # 3) test_auth_svc (member of db_auth_service only)
+        with isolated_mssql_db.connect() as conn:
+            conn.execute(
+                text(
+                    """
+                    IF USER_ID('test_agent_ro') IS NULL CREATE USER test_agent_ro WITHOUT LOGIN;
+                    IF USER_ID('test_alert_wr') IS NULL CREATE USER test_alert_wr WITHOUT LOGIN;
+                    IF USER_ID('test_auth_svc') IS NULL CREATE USER test_auth_svc WITHOUT LOGIN;
+
+                    GRANT SELECT ON SCHEMA::dbo TO test_agent_ro;
+                    DENY SELECT ON SCHEMA::evaluation TO test_agent_ro;
+                    DENY SELECT, INSERT, UPDATE, DELETE ON OBJECT::dbo.users TO test_agent_ro;
+                    DENY SELECT, INSERT, UPDATE, DELETE ON OBJECT::dbo.refresh_tokens TO test_agent_ro;
+                    DENY SELECT, INSERT, UPDATE, DELETE ON OBJECT::dbo.organization_memberships TO test_agent_ro;
+                    DENY SELECT, INSERT, UPDATE, DELETE ON OBJECT::dbo.organizations TO test_agent_ro;
+                    DENY EXECUTE ON OBJECT::dbo.usp_auth_login_lookup TO test_agent_ro;
+                    DENY EXECUTE ON OBJECT::dbo.usp_auth_rotate_refresh_token TO test_agent_ro;
+                    DENY EXECUTE ON OBJECT::dbo.usp_auth_revoke_refresh_token TO test_agent_ro;
+
+                    GRANT SELECT, INSERT, UPDATE ON OBJECT::dbo.leakage_alerts TO test_alert_wr;
+                    GRANT SELECT, INSERT ON OBJECT::dbo.leakage_alert_history TO test_alert_wr;
+                    DENY SELECT, INSERT, UPDATE, DELETE ON OBJECT::dbo.users TO test_alert_wr;
+                    DENY SELECT, INSERT, UPDATE, DELETE ON OBJECT::dbo.refresh_tokens TO test_alert_wr;
+                    DENY SELECT, INSERT, UPDATE, DELETE ON OBJECT::dbo.organization_memberships TO test_alert_wr;
+                    DENY SELECT, INSERT, UPDATE, DELETE ON OBJECT::dbo.organizations TO test_alert_wr;
+                    DENY EXECUTE ON OBJECT::dbo.usp_auth_login_lookup TO test_alert_wr;
+
+                    ALTER ROLE db_auth_service ADD MEMBER test_auth_svc;
+
+                    -- Seed an invoice in Org B so we can test financial table RLS
+                    INSERT INTO dbo.subscriptions (
+                        org_id, account_id, plan_id, contracted_seats, billing_cycle, status,
+                        start_date, end_date, base_monthly_price, included_seats, extra_seat_price,
+                        included_api_calls, overage_rate_per_1k, currency_code, created_at
+                    ) VALUES (
+                        :ob, :ab, 1, 10, 'monthly', 'active', '2026-01-01', NULL, 1000, 10, 50, 10000, 5, 'INR', '2026-01-01'
+                    );
+                    DECLARE @sub_b INT = SCOPE_IDENTITY();
+                    INSERT INTO dbo.invoices (
+                        org_id, invoice_number, account_id, subscription_id, billing_period_start, billing_period_end,
+                        base_amount, overage_amount, discount_amount, tax_rate, tax_amount, currency_code, status, issued_at
+                    ) VALUES (
+                        :ob, 'INV-RLSB-1', :ab, @sub_b, '2026-09-01', '2026-09-30', 1000, 0, 0, 0.18, 180, 'INR', 'paid', '2026-09-30'
+                    );
+                    """
+                ),
+                {"ob": org_b, "ab": acct_b},
+            )
+
+            # 1. Ordinary principal CANNOT bypass RLS via sp_set_session_context('is_system_admin', 1)
+            conn.execute(text("EXECUTE AS USER = 'test_agent_ro';"))
+            try:
+                conn.execute(text("EXEC sys.sp_set_session_context @key = N'is_system_admin', @value = 1"))
+                conn.execute(text("EXEC sys.sp_set_session_context @key = N'org_id', @value = :oa"), {"oa": org_a})
+
+                # Tenant A cannot read Tenant B's accounts, invoices, or audit logs even with is_system_admin=1
+                seen_accts = conn.execute(text("SELECT account_id FROM dbo.accounts")).scalars().all()
+                assert acct_b not in seen_accts
+                assert seen_accts == [acct_a]
+
+                seen_invs = conn.execute(text("SELECT invoice_number FROM dbo.invoices")).scalars().all()
+                assert "INV-RLSB-1" not in seen_invs
+
+                assert conn.execute(text("SELECT COUNT(*) FROM dbo.investigation_audit_log WHERE account_id = :a"), {"a": acct_a}).scalar() >= 1
+
+                # Switch SESSION_CONTEXT to org_b -> must NOT see org_a's audit log
+                conn.execute(text("EXEC sys.sp_set_session_context @key = N'org_id', @value = :ob"), {"ob": org_b})
+                assert conn.execute(text("SELECT COUNT(*) FROM dbo.investigation_audit_log WHERE account_id = :a"), {"a": acct_a}).scalar() == 0
+
+                # test_agent_ro cannot read users, memberships, or refresh_tokens
+                for restricted_tbl in ("dbo.users", "dbo.organization_memberships", "dbo.refresh_tokens"):
+                    with pytest.raises(Exception):
+                        conn.execute(text(f"SELECT COUNT(*) FROM {restricted_tbl}")).scalar()
+            finally:
+                conn.execute(text("REVERT;"))
+
+            # 2. test_alert_wr: block predicates prevent cross-tenant INSERT, UPDATE, and tenant reassignment
+            conn.execute(text("EXECUTE AS USER = 'test_alert_wr';"))
+            try:
+                conn.execute(text("EXEC sys.sp_set_session_context @key = N'org_id', @value = :oa"), {"oa": org_a})
+
+                # Cannot read Tenant B's alert
+                assert conn.execute(text("SELECT COUNT(*) FROM dbo.leakage_alerts WHERE alert_id = :ab"), {"ab": alert_b}).scalar() == 0
+
+                # Cross-tenant INSERT (org_id = org_b while session is org_a) must be blocked by RLS BLOCK PREDICATE
+                with pytest.raises(Exception):
+                    conn.execute(
+                        text(
+                            """
+                            INSERT INTO dbo.leakage_alerts (org_id, scenario_key, leak_type, account_id, billing_month_start, detection_source, estimated_exposure, currency_code, status)
+                            VALUES (:ob, 'CROSS_INS', 'underbilling_overage', :ab, '2026-09-01', 'deterministic_sql', 100, 'INR', 'open')
+                            """
+                        ),
+                        {"ob": org_b, "ab": acct_b},
+                    )
+
+                # Insert own org_a alert, then attempt tenant reassignment (UPDATE org_id = org_b) -> must be blocked
+                conn.execute(
+                    text(
+                        """
+                        INSERT INTO dbo.leakage_alerts (org_id, scenario_key, leak_type, account_id, billing_month_start, detection_source, estimated_exposure, currency_code, status)
+                        VALUES (:oa, 'OWN_A_1', 'underbilling_overage', :aa, '2026-09-01', 'deterministic_sql', 100, 'INR', 'open')
+                        """
+                    ),
+                    {"oa": org_a, "aa": acct_a},
+                )
+                with pytest.raises(Exception):
+                    conn.execute(
+                        text("UPDATE dbo.leakage_alerts SET org_id = :ob WHERE scenario_key = 'OWN_A_1'"),
+                        {"ob": org_b},
+                    )
+
+                # test_alert_wr cannot modify users or refresh_tokens
+                with pytest.raises(Exception):
+                    conn.execute(text("UPDATE dbo.users SET is_active = 0 WHERE 1 = 0"))
+                with pytest.raises(Exception):
+                    conn.execute(text("DELETE FROM dbo.refresh_tokens WHERE 1 = 0"))
+            finally:
+                conn.execute(text("REVERT;"))
+
+            # 3. test_auth_svc: Tenant A session cannot read Tenant B's memberships or refresh_tokens
+            conn.execute(text("EXECUTE AS USER = 'test_auth_svc';"))
+            try:
+                conn.execute(text("EXEC sys.sp_set_session_context @key = N'org_id', @value = :oa"), {"oa": org_a})
+                mems = conn.execute(text("SELECT org_id FROM dbo.organization_memberships")).scalars().all()
+                assert all(m == org_a for m in mems)
+                toks = conn.execute(text("SELECT org_id FROM dbo.refresh_tokens")).scalars().all()
+                assert all(t == org_a for t in toks)
+            finally:
+                conn.execute(text("REVERT;"))
+
+            # Reused connection with no org_id must NOT see Org A's account for non-sysadmin principal
+            conn.execute(text("EXECUTE AS USER = 'test_agent_ro';"))
+            try:
+                conn.execute(text("EXEC sys.sp_set_session_context @key = N'org_id', @value = NULL"))
+                seen_by_none = conn.execute(text("SELECT account_id FROM dbo.accounts WHERE account_id = :a"), {"a": acct_a}).scalars().all()
+                assert seen_by_none == []
+            finally:
+                conn.execute(text("REVERT;"))
+
+        # --- ACTUAL SQL LOGINS (SEPARATE POOLED ENGINES, NOT EXECUTE AS USER) ---
+        base_url = isolated_mssql_db.url
+        login_defs = [
+            ("ari_test_ro", "TestRoPass!2026"),
+            ("ari_test_aw", "TestAwPass!2026"),
+            ("ari_test_auth", "TestAuthPass!2026"),
+        ]
+        master_eng = _make_test_engine("master")
+        ro_eng = create_engine(base_url.set(username="ari_test_ro", password="TestRoPass!2026"), pool_size=1, max_overflow=0)
+        aw_eng = create_engine(base_url.set(username="ari_test_aw", password="TestAwPass!2026"), pool_size=1, max_overflow=0)
+        auth_eng = create_engine(base_url.set(username="ari_test_auth", password="TestAuthPass!2026"), pool_size=1, max_overflow=0)
+        try:
+            with master_eng.connect() as mc:
+                for lname, lpw in login_defs:
+                    mc.execute(
+                        text(
+                            f"""
+                            IF SUSER_ID('{lname}') IS NULL
+                                CREATE LOGIN [{lname}] WITH PASSWORD = '{lpw}', CHECK_POLICY = OFF;
+                            """
+                        )
+                    )
+            with isolated_mssql_db.connect() as dc:
+                dc.execute(
+                    text(
+                        """
+                        IF USER_ID('ari_test_ro') IS NULL CREATE USER ari_test_ro FOR LOGIN ari_test_ro;
+                        IF USER_ID('ari_test_aw') IS NULL CREATE USER ari_test_aw FOR LOGIN ari_test_aw;
+                        IF USER_ID('ari_test_auth') IS NULL CREATE USER ari_test_auth FOR LOGIN ari_test_auth;
+
+                        GRANT SELECT ON SCHEMA::dbo TO ari_test_ro;
+                        DENY SELECT ON SCHEMA::evaluation TO ari_test_ro;
+                        DENY SELECT, INSERT, UPDATE, DELETE ON OBJECT::dbo.users TO ari_test_ro;
+                        DENY SELECT, INSERT, UPDATE, DELETE ON OBJECT::dbo.refresh_tokens TO ari_test_ro;
+                        DENY SELECT, INSERT, UPDATE, DELETE ON OBJECT::dbo.organization_memberships TO ari_test_ro;
+                        DENY SELECT, INSERT, UPDATE, DELETE ON OBJECT::dbo.organizations TO ari_test_ro;
+
+                        GRANT SELECT, INSERT, UPDATE, DELETE ON OBJECT::dbo.leakage_alerts TO ari_test_aw;
+                        DENY SELECT, INSERT, UPDATE, DELETE ON OBJECT::dbo.users TO ari_test_aw;
+                        DENY SELECT, INSERT, UPDATE, DELETE ON OBJECT::dbo.refresh_tokens TO ari_test_aw;
+                        DENY SELECT, INSERT, UPDATE, DELETE ON OBJECT::dbo.organization_memberships TO ari_test_aw;
+
+                        ALTER ROLE db_auth_service ADD MEMBER ari_test_auth;
+                        """
+                    )
+                )
+
+            # 1. Actual SQL login ari_test_ro with pool_size=1: Tenant A -> reset -> unauthenticated sees 0 rows
+            with ro_eng.connect() as c1:
+                c1.execute(text("EXEC sys.sp_set_session_context @key = N'org_id', @value = :oa"), {"oa": org_a})
+                assert c1.execute(text("SELECT account_id FROM dbo.accounts")).scalars().all() == [acct_a]
+                c1.execute(text("EXEC sys.sp_set_session_context @key = N'org_id', @value = NULL"))
+            with ro_eng.connect() as c2:
+                assert c2.execute(text("SELECT account_id FROM dbo.accounts")).scalars().all() == []
+
+            # 2. Actual SQL login ari_test_aw: cross-tenant DELETE blocked by RLS
+            with aw_eng.begin() as caw:
+                caw.execute(text("EXEC sys.sp_set_session_context @key = N'org_id', @value = :oa"), {"oa": org_a})
+                del_res = caw.execute(text("DELETE FROM dbo.leakage_alerts WHERE alert_id = :ab"), {"ab": alert_b})
+                assert del_res.rowcount == 0
+
+            # 3. Actual SQL login ari_test_auth: can call usp_auth_login_lookup, cannot read dbo.accounts
+            with auth_eng.connect() as cauth:
+                login_row = cauth.execute(text("EXEC dbo.usp_auth_login_lookup @email = 'admin_a@orga.com'")).mappings().first()
+                assert login_row is not None and login_row["org_id"] == org_a
+                with pytest.raises(Exception):
+                    cauth.execute(text("SELECT COUNT(*) FROM dbo.accounts")).scalar()
+
+            # 4. Verify 06 rollback behavior on simulated failure
+            with isolated_mssql_db.connect() as rconn:
+                with pytest.raises(Exception):
+                    rconn.execute(
+                        text(
+                            """
+                            SET XACT_ABORT ON;
+                            BEGIN TRY
+                                BEGIN TRANSACTION;
+                                INSERT INTO dbo.schema_migrations (version, description) VALUES ('1.3_fail', 'rollback test');
+                                THROW 50099, 'Simulated 06 failure', 1;
+                                COMMIT TRANSACTION;
+                            END TRY
+                            BEGIN CATCH
+                                IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+                                THROW;
+                            END CATCH;
+                            """
+                        )
+                    )
+                assert rconn.execute(text("SELECT COUNT(*) FROM dbo.schema_migrations WHERE version = '1.3_fail'")).scalar() == 0
+        finally:
+            ro_eng.dispose()
+            aw_eng.dispose()
+            auth_eng.dispose()
+            with master_eng.connect() as mc:
+                for lname, _ in login_defs:
+                    mc.execute(
+                        text(
+                            f"""
+                            DECLARE @k NVARCHAR(MAX) = N'';
+                            SELECT @k = @k + N'KILL ' + CAST(session_id AS NVARCHAR(10)) + N';'
+                            FROM sys.dm_exec_sessions
+                            WHERE login_name = '{lname}' AND session_id <> @@SPID;
+                            IF LEN(@k) > 0 EXEC sp_executesql @k;
+                            IF SUSER_ID('{lname}') IS NOT NULL DROP LOGIN [{lname}];
+                            """
+                        )
+                    )
+            master_eng.dispose()
+
+
+def test_mssql_migration_06_rejects_mismatched_child_org_id_and_rolls_back(isolated_mssql_db):
+    # Create an intentionally mismatched org_id between dbo.invoices (org_a) and dbo.subscriptions (org_b),
+    # then rerun 06 and verify it throws and rolls back cleanly without altering original data.
+    with isolated_mssql_db.connect() as conn:
+        org_a = conn.execute(text("SELECT TOP (1) org_id FROM dbo.organizations WHERE slug <> 'default-dev-org' ORDER BY org_id ASC")).scalar_one()
+        org_b = conn.execute(text("SELECT TOP (1) org_id FROM dbo.organizations WHERE slug <> 'default-dev-org' ORDER BY org_id DESC")).scalar_one()
+        assert org_a != org_b
+
+        inv_id = conn.execute(text("SELECT TOP (1) invoice_id FROM dbo.invoices WHERE org_id = :ob"), {"ob": org_b}).scalar_one()
+        conn.execute(text("ALTER SECURITY POLICY security.TenantIsolationPolicy WITH (STATE = OFF);"))
+        conn.execute(text("UPDATE dbo.invoices SET org_id = :oa WHERE invoice_id = :iid"), {"oa": org_a, "iid": inv_id})
+        conn.execute(text("ALTER SECURITY POLICY security.TenantIsolationPolicy WITH (STATE = ON);"))
+
+        try:
+            with pytest.raises(Exception, match="Mismatched non-NULL org_id"):
+                _exec_sql_script(conn, Path("database/06_schema_v1_3_auth_and_tenancy.sql"), TEST_DB_NAME)
+
+            # Original mismatched row remains intact (rolled back) and RLS policy is still ON
+            still_org_a = conn.execute(text("SELECT org_id FROM dbo.invoices WHERE invoice_id = :iid"), {"iid": inv_id}).scalar_one()
+            assert still_org_a == org_a
+            rls_enabled = conn.execute(text("SELECT is_enabled FROM sys.security_policies WHERE name = 'TenantIsolationPolicy'")).scalar_one()
+            assert bool(rls_enabled) is True
+        finally:
+            conn.execute(text("ALTER SECURITY POLICY security.TenantIsolationPolicy WITH (STATE = OFF);"))
+            conn.execute(text("UPDATE dbo.invoices SET org_id = :ob WHERE invoice_id = :iid"), {"ob": org_b, "iid": inv_id})
+            conn.execute(text("ALTER SECURITY POLICY security.TenantIsolationPolicy WITH (STATE = ON);"))
+
+        # Valid rerun succeeds after repairing the mismatch
+        _exec_sql_script(conn, Path("database/06_schema_v1_3_auth_and_tenancy.sql"), TEST_DB_NAME)

@@ -1,0 +1,14 @@
+.git
+.github
+.venv
+venv
+.env
+.pytest_cache
+__pycache__
+*.pyc
+backupdb
+artifacts
+logs
+*.log
+*.bak
+eval_results.json

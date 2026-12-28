@@ -6,12 +6,56 @@ from dotenv import load_dotenv
 load_dotenv()
 
 API_BASE_URL = os.getenv("API_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
-API_KEY = os.getenv("API_KEY", "").strip()
-HEADERS = {"X-API-Key": API_KEY} if API_KEY else {}
+DEV_API_KEY = os.getenv("API_KEY", "").strip() if os.getenv("ALLOW_DEV_API_KEY", "0").strip() == "1" else ""
 
 st.set_page_config(page_title="Autonomous Revenue Intelligence", layout="wide")
 st.title("Autonomous Revenue Intelligence")
 st.caption("Deterministic SQL + ML anomaly detection with grounded investigation reports")
+
+with st.sidebar:
+    st.subheader("Authentication")
+    if "access_token" not in st.session_state:
+        st.session_state["access_token"] = ""
+    if "user_email" not in st.session_state:
+        st.session_state["user_email"] = ""
+
+    if st.session_state["access_token"]:
+        st.success(f"Signed in as {st.session_state['user_email'] or 'JWT user'}")
+        if st.button("Sign Out"):
+            st.session_state["access_token"] = ""
+            st.session_state["user_email"] = ""
+            st.rerun()
+    else:
+        login_email = st.text_input("Email", key="login_email")
+        login_pw = st.text_input("Password", type="password", key="login_pw")
+        if st.button("Sign In"):
+            try:
+                resp = requests.post(
+                    f"{API_BASE_URL}/auth/login",
+                    json={"email": login_email, "password": login_pw},
+                    timeout=10,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                st.session_state["access_token"] = data["access_token"]
+                st.session_state["user_email"] = data.get("email", login_email)
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Sign in failed: {exc}")
+
+if st.session_state.get("access_token"):
+    HEADERS = {"Authorization": f"Bearer {st.session_state['access_token']}"}
+elif DEV_API_KEY:
+    HEADERS = {"X-API-Key": DEV_API_KEY}
+else:
+    HEADERS = {}
+
+
+def _format_summary_metric(metric: dict) -> str:
+    by_curr = metric.get("by_currency") or {}
+    if not by_curr:
+        return f"INR {float(metric.get('est_inr') or 0):,.2f}"
+    return " | ".join(f"{c} {float(v.get('est_amount', 0)):,.2f}" for c, v in sorted(by_curr.items()))
 
 
 try:
@@ -25,10 +69,10 @@ try:
     di = summary.get("duplicate_invoice_charge", {})
     ar = summary.get("anomalous_refund_spike", {})
 
-    c1.metric("Underbilling Overages", f"{ub.get('cnt', 0)} cases", f"INR {float(ub.get('est_inr', 0)):,.2f}")
-    c2.metric("Expired Discounts", f"{ed.get('cnt', 0)} cases", f"INR {float(ed.get('est_inr', 0)):,.2f}")
-    c3.metric("Duplicate Invoices", f"{di.get('cnt', 0)} cases", f"INR {float(di.get('est_inr', 0)):,.2f}")
-    c4.metric("Refund Spikes", f"{ar.get('cnt', 0)} cases", f"INR {float(ar.get('est_inr', 0)):,.2f}")
+    c1.metric("Underbilling Overages", f"{ub.get('cnt', 0)} cases", _format_summary_metric(ub))
+    c2.metric("Expired Discounts", f"{ed.get('cnt', 0)} cases", _format_summary_metric(ed))
+    c3.metric("Duplicate Invoices", f"{di.get('cnt', 0)} cases", _format_summary_metric(di))
+    c4.metric("Refund Spikes", f"{ar.get('cnt', 0)} cases", _format_summary_metric(ar))
 except Exception as exc:
     st.warning(f"Could not load /leaks/summary from {API_BASE_URL}: {exc}")
 

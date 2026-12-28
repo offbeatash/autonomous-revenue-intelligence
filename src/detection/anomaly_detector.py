@@ -431,6 +431,10 @@ def persist_ml_scores_to_db(
             conn.execute(text("SELECT COL_LENGTH('dbo.ml_anomaly_scores', 'feature_schema_version')")).scalar()
             is not None
         )
+        has_org_col = (
+            conn.execute(text("SELECT COL_LENGTH('dbo.ml_anomaly_scores', 'org_id')")).scalar()
+            is not None
+        )
         for idx, row in scored_df.iterrows():
             aid = int(row["account_id"])
             bmonth = pd.Timestamp(row["billing_month"]).strftime("%Y-%m-%d")
@@ -454,7 +458,46 @@ def persist_ml_scores_to_db(
                 "is_ml_anomaly": 1 if flagged else 0,
                 "refund_to_billing_ratio": round(float(row["refund_to_billing_ratio"]), 6),
             }
-            if has_currency_col and has_schema_col:
+            if has_currency_col and has_schema_col and has_org_col:
+                conn.execute(
+                    text("""
+                        MERGE dbo.ml_anomaly_scores AS target
+                        USING (
+                            SELECT
+                                :account_id AS account_id,
+                                :billing_month AS billing_month,
+                                :currency_code AS currency_code,
+                                :model_version AS model_version,
+                                (SELECT org_id FROM dbo.accounts WHERE account_id = :account_id) AS org_id
+                        ) AS src
+                        ON target.account_id = src.account_id
+                           AND target.billing_month = src.billing_month
+                           AND target.currency_code = src.currency_code
+                           AND target.model_version = src.model_version
+                        WHEN MATCHED THEN
+                            UPDATE SET
+                                anomaly_score = :anomaly_score,
+                                score_threshold = :score_threshold,
+                                is_ml_anomaly = :is_ml_anomaly,
+                                refund_to_billing_ratio = :refund_to_billing_ratio,
+                                feature_schema_version = :feature_schema_version,
+                                as_of_date = CAST(:as_of_date AS DATETIME2(0)),
+                                scored_at = SYSUTCDATETIME()
+                        WHEN NOT MATCHED THEN
+                            INSERT (
+                                org_id, account_id, billing_month, currency_code, model_version,
+                                anomaly_score, score_threshold, is_ml_anomaly,
+                                refund_to_billing_ratio, feature_schema_version, as_of_date
+                            )
+                            VALUES (
+                                src.org_id, :account_id, :billing_month, :currency_code, :model_version,
+                                :anomaly_score, :score_threshold, :is_ml_anomaly,
+                                :refund_to_billing_ratio, :feature_schema_version, CAST(:as_of_date AS DATETIME2(0))
+                            );
+                    """),
+                    params,
+                )
+            elif has_currency_col and has_schema_col:
                 conn.execute(
                     text("""
                         MERGE dbo.ml_anomaly_scores AS target
@@ -618,7 +661,7 @@ def run_deterministic_and_ml_detection(
                 as_of_date=train_as_of_date,
             )
             ml_df = score_ml_features(ml_eval_raw_df, artifact_path=DEFAULT_ARTIFACT_PATH)
-            saved_scores = persist_ml_scores_to_db(ml_df, as_of_date=eval_as_of_date)
+            saved_scores = persist_ml_scores_to_db(ml_df, engine=engine, as_of_date=eval_as_of_date)
             print(f"Saved artifact to {DEFAULT_ARTIFACT_PATH} and persisted {saved_scores} ML score rows.")
         else:
             # Fit strictly on ml_train_raw_df in memory; never fit on ml_eval_raw_df
