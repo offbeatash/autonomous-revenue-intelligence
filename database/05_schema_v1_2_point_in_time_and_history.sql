@@ -1,14 +1,3 @@
-/*
-============================================================
-MIGRATION: v1.2 — Point-in-Time ML Features, Multi-Currency Scores & History Tables
-IDEMPOTENT & TRANSACTIONAL:
-  - Uses SET XACT_ABORT ON + single BEGIN TRY / BEGIN TRANSACTION / COMMIT
-  - Executes view/TVF DDL via sp_executesql inside the transaction so
-    any failure rolls back all schema and version changes cleanly.
-NOTE: Review before executing against live database.
-============================================================
-*/
-
 USE RevenueIntelligenceDB;
 GO
 
@@ -87,8 +76,6 @@ BEGIN TRY
             ALTER TABLE dbo.ml_anomaly_scores
             ADD currency_code CHAR(3) NULL;
 
-            -- Execute backfill and NOT NULL alter via sp_executesql so SQL Server
-            -- compiles the new column reference after ALTER TABLE ADD in the same transaction.
             EXEC sys.sp_executesql N'
             IF EXISTS (
                 SELECT 1
@@ -141,7 +128,6 @@ BEGIN TRY
             ADD as_of_date DATETIME2(0) NULL;
         END;
 
-        -- Rebuild unique constraint to include currency_code
         IF EXISTS (
             SELECT 1
             FROM sys.key_constraints kc
@@ -222,9 +208,6 @@ BEGIN TRY
     ';
 
     -- 6. CANONICAL POINT-IN-TIME ML FEATURE FUNCTION (INLINE TVF)
-    -- Usage aggregation uses correlated OUTER APPLY over exact [billing_period_start, billing_period_end]
-    -- so mid-month and multi-month billing periods match accurately.
-    -- Note: Usage metrics are account-level operational activity (not currency-specific).
     EXEC sys.sp_executesql N'
     CREATE OR ALTER FUNCTION dbo.fn_account_month_ml_features
     (
