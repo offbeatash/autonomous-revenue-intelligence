@@ -7,7 +7,6 @@ SET XACT_ABORT ON;
 BEGIN TRY
     BEGIN TRANSACTION;
 
-    -- 1. SCHEMA VERSION TRACKING
     IF OBJECT_ID('dbo.schema_migrations', 'U') IS NULL
     BEGIN
         CREATE TABLE dbo.schema_migrations
@@ -25,7 +24,6 @@ BEGIN TRY
         VALUES ('1.1', 'Baseline schema, indexes, security roles, audit views, and P3 audit history tables');
     END;
 
-    -- 2. HISTORICAL STATE TABLES FOR FUTURE DATASETS
     IF OBJECT_ID('dbo.subscription_status_history', 'U') IS NULL
     BEGIN
         CREATE TABLE dbo.subscription_status_history
@@ -68,7 +66,6 @@ BEGIN TRY
             ON dbo.usage_ingestion_history(event_id, transitioned_at DESC);
     END;
 
-    -- 3. EXTEND ML ANOMALY SCORES WITH CURRENCY_CODE, FEATURE SCHEMA VERSION & AS_OF_DATE
     IF OBJECT_ID('dbo.ml_anomaly_scores', 'U') IS NOT NULL
     BEGIN
         IF COL_LENGTH('dbo.ml_anomaly_scores', 'currency_code') IS NULL
@@ -157,7 +154,6 @@ BEGIN TRY
         END;
     END;
 
-    -- 4. SUPPORTING INDEXES FOR POINT-IN-TIME QUERIES
     IF NOT EXISTS (
         SELECT 1 FROM sys.indexes
         WHERE name = 'IX_refunds_status_refunded_at'
@@ -180,7 +176,6 @@ BEGIN TRY
         INCLUDE (billing_period_end, subscription_id, issued_at, total_amount, discount_amount, overage_amount, billed_api_calls);
     END;
 
-    -- 5. REFUND BY BILLING PERIOD VIEW (VERSION-CONTROLLED)
     EXEC sys.sp_executesql N'
     CREATE OR ALTER VIEW dbo.vw_refund_by_billing_period AS
     SELECT
@@ -207,7 +202,6 @@ BEGIN TRY
     WHERE i.status <> ''void'';
     ';
 
-    -- 6. CANONICAL POINT-IN-TIME ML FEATURE FUNCTION (INLINE TVF)
     EXEC sys.sp_executesql N'
     CREATE OR ALTER FUNCTION dbo.fn_account_month_ml_features
     (
@@ -384,14 +378,12 @@ BEGIN TRY
     );
     ';
 
-    -- 7. BACKWARD-COMPATIBLE WRAPPER VIEW
     EXEC sys.sp_executesql N'
     CREATE OR ALTER VIEW dbo.vw_account_month_ml_features AS
     SELECT *
     FROM dbo.fn_account_month_ml_features(NULL);
     ';
 
-    -- 8. LEAST-PRIVILEGE GRANTS
     IF EXISTS (SELECT 1 FROM sys.database_principals WHERE name = 'agent_readonly')
     BEGIN
         GRANT SELECT ON OBJECT::dbo.fn_account_month_ml_features TO agent_readonly;

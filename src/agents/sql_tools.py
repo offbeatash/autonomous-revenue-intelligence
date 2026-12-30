@@ -558,11 +558,23 @@ def fetch_leak_summary_metrics(
         max_rows=50,
         org_id=org_id,
     )
+    # 5th leak type: payment shortfall on overdue/partially_paid/paid non-void invoices
+    shortfall_rows = _execute_parameterized_select(
+        f"SELECT currency_code, COUNT(*) AS cnt, COALESCE(SUM(uncollected_balance), 0) AS est_amount "
+        f"FROM dbo.vw_payment_reconciliation "
+        f"WHERE invoice_status IN ('overdue', 'partially_paid', 'paid') "
+        f"AND uncollected_balance > 0.01 AND total_refunded = 0 {acct_clause} "
+        f"GROUP BY currency_code",
+        params=params,
+        max_rows=50,
+        org_id=org_id,
+    )
     return {
         "underbilling_overage": _group_currency_metrics(underbill_rows),
         "expired_discount_applied": _group_currency_metrics(exp_disc_rows),
         "duplicate_invoice_charge": _group_currency_metrics(dup_inv_rows),
         "anomalous_refund_spike": _group_currency_metrics(anom_refund_rows),
+        "payment_shortfall": _group_currency_metrics(shortfall_rows),
     }
 
 

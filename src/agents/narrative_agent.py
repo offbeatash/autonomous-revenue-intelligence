@@ -358,3 +358,200 @@ def synthesize_grounded_narrative(
     report: Mapping[str, Any],
 ) -> str:
     return synthesize_grounded_narrative_with_meta(report)["narrative"]
+
+
+def assess_investigation_ambiguity(report: Mapping[str, Any]) -> tuple[bool, list[str]]:
+    """Determine whether an investigation requires the bounded LLM tool loop."""
+    reasons: list[str] = []
+    if not report.get("usage_complete", True):
+        reasons.append("incomplete_usage_ingestion")
+    if report.get("multi_currency"):
+        reasons.append("multi_currency_period")
+    breakdown = report.get("exposure_breakdown") or {}
+    active_leaks = [k for k, v in breakdown.items() if float(v or 0.0) > 0.0]
+    if len(active_leaks) > 1:
+        reasons.append("multiple_overlapping_leaks")
+    recon = report.get("reconciliation") or {}
+    if float(recon.get("approved_refund_total") or 0.0) > 0.0:
+        reasons.append("unsettled_approved_refunds")
+    return len(reasons) > 0, reasons
+
+
+def run_bounded_tool_loop(
+    report: Mapping[str, Any],
+    evidence: Mapping[str, Any] | None = None,
+    org_id: int | None = None,
+    max_iterations: int = 3,
+    client: Any = None,
+) -> dict[str, Any]:
+    """Bounded read-only tool loop with claim-level verification and deterministic fallback."""
+    from src.agents.claim_verifier import verify_claims
+    from src.agents.tool_registry import InvestigationToolRegistry
+
+    is_ambiguous, reasons = assess_investigation_ambiguity(report)
+    fallback_text = _build_fallback(report)
+    if not is_ambiguous:
+        return {
+            "used_tool_loop": False,
+            "ambiguity_reasons": [],
+            "iterations": 0,
+            "tool_calls": [],
+            "claims": [],
+            "rejected_claims": [],
+            "narrative": fallback_text,
+            "fallback_used": True,
+            "reason": "not_ambiguous",
+        }
+
+    if os.getenv("DISABLE_NARRATIVE_LLM", "").strip().lower() in {"1", "true", "yes"}:
+        return {
+            "used_tool_loop": False,
+            "ambiguity_reasons": reasons,
+            "iterations": 0,
+            "tool_calls": [],
+            "claims": [],
+            "rejected_claims": [],
+            "narrative": fallback_text,
+            "fallback_used": True,
+            "reason": "llm_disabled",
+        }
+
+    api_key = os.getenv("GROQ_API_KEY", "").strip()
+    if client is None and (not api_key or api_key.startswith(("CHANGE_ME", "YOUR_"))):
+        return {
+            "used_tool_loop": False,
+            "ambiguity_reasons": reasons,
+            "iterations": 0,
+            "tool_calls": [],
+            "claims": [],
+            "rejected_claims": [],
+            "narrative": fallback_text,
+            "fallback_used": True,
+            "reason": "missing_api_key",
+        }
+
+    registry = InvestigationToolRegistry()
+    llm_client = client or OpenAI(api_key=api_key, base_url=GROQ_BASE_URL, timeout=20.0, max_retries=1)
+    model = os.getenv("GROQ_MODEL", DEFAULT_GROQ_MODEL).strip() or DEFAULT_GROQ_MODEL
+    authorized_aid = int(report.get("account_id") or 0)
+    seen_calls: set[tuple[str, str]] = set()
+    tool_trace: list[dict[str, Any]] = []
+    collected_evidence = dict(evidence or {})
+
+    messages: list[dict[str, str]] = [
+        {
+            "role": "system",
+            "content": (
+                "You are a B2B SaaS revenue auditor. Return ONLY JSON.\n"
+                "To call a read-only tool: {\"action\": \"tool\", \"tool\": \"<name>\", \"arguments\": {...}}\n"
+                "To conclude: {\"action\": \"final\", \"claims\": [{\"id\": \"c1\", \"text\": \"...\", \"type\": \"fact|interpretation|recommendation\", \"evidence_ids\": [\"...\"]}]}\n"
+                "Never invent financial numbers, dates, currencies, or evidence IDs.\n"
+                f"Available tools: {json.dumps(registry.list_schemas())}"
+            ),
+        },
+        {
+            "role": "user",
+            "content": f"Investigate report (ambiguity={reasons}): {json.dumps(_sanitize_payload(dict(report)), default=str)}",
+        },
+    ]
+
+    for step in range(1, max(1, int(max_iterations)) + 1):
+        try:
+            resp = llm_client.chat.completions.create(
+                model=model,
+                temperature=0.0,
+                max_tokens=512,
+                messages=messages,
+            )
+            raw_content = (resp.choices[0].message.content or "").strip()
+            parsed = json.loads(raw_content)
+        except Exception as exc:
+            return {
+                "used_tool_loop": True,
+                "ambiguity_reasons": reasons,
+                "iterations": step,
+                "tool_calls": tool_trace,
+                "claims": [],
+                "rejected_claims": [],
+                "narrative": fallback_text,
+                "fallback_used": True,
+                "reason": f"llm_or_parse_error:{type(exc).__name__}",
+            }
+
+        action = str(parsed.get("action") or "").lower()
+        if action == "tool":
+            tname = str(parsed.get("tool") or "")
+            targs = parsed.get("arguments") or {}
+            sig = (tname, json.dumps(targs, sort_keys=True, default=str))
+            if sig in seen_calls:
+                return {
+                    "used_tool_loop": True,
+                    "ambiguity_reasons": reasons,
+                    "iterations": step,
+                    "tool_calls": tool_trace,
+                    "claims": [],
+                    "rejected_claims": [],
+                    "narrative": fallback_text,
+                    "fallback_used": True,
+                    "reason": "repeated_tool_call",
+                }
+            seen_calls.add(sig)
+            res = registry.execute(tname, targs, authorized_account_id=authorized_aid, org_id=org_id)
+            tool_trace.append({"step": step, "tool": tname, "ok": res.get("ok", False), "error": res.get("error")})
+            if res.get("ok"):
+                collected_evidence[tname] = res.get("rows", [])
+            messages.append({"role": "assistant", "content": raw_content})
+            messages.append({"role": "user", "content": f"Tool result: {json.dumps(res, default=str)}"})
+            continue
+
+        if action == "final":
+            claims = parsed.get("claims") or []
+            ver = verify_claims(claims, report, collected_evidence)
+            if not ver["verified_claims"]:
+                return {
+                    "used_tool_loop": True,
+                    "ambiguity_reasons": reasons,
+                    "iterations": step,
+                    "tool_calls": tool_trace,
+                    "claims": [],
+                    "rejected_claims": ver["rejected_claims"],
+                    "narrative": fallback_text,
+                    "fallback_used": True,
+                    "reason": "no_verified_claims",
+                }
+            narrative = " ".join(c["text"] for c in ver["verified_claims"])
+            return {
+                "used_tool_loop": True,
+                "ambiguity_reasons": reasons,
+                "iterations": step,
+                "tool_calls": tool_trace,
+                "claims": ver["verified_claims"],
+                "rejected_claims": ver["rejected_claims"],
+                "narrative": narrative,
+                "fallback_used": False,
+                "reason": "ok",
+            }
+
+        return {
+            "used_tool_loop": True,
+            "ambiguity_reasons": reasons,
+            "iterations": step,
+            "tool_calls": tool_trace,
+            "claims": [],
+            "rejected_claims": [],
+            "narrative": fallback_text,
+            "fallback_used": True,
+            "reason": "invalid_action",
+        }
+
+    return {
+        "used_tool_loop": True,
+        "ambiguity_reasons": reasons,
+        "iterations": max_iterations,
+        "tool_calls": tool_trace,
+        "claims": [],
+        "rejected_claims": [],
+        "narrative": fallback_text,
+        "fallback_used": True,
+        "reason": "max_iterations_reached",
+    }

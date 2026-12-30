@@ -1,7 +1,5 @@
 USE RevenueIntelligenceDB;
 GO
-
--- 1. PERSISTED ML SCORING RESULTS
 IF OBJECT_ID('dbo.ml_anomaly_scores', 'U') IS NULL
 BEGIN
     CREATE TABLE dbo.ml_anomaly_scores
@@ -26,8 +24,6 @@ BEGIN
         INCLUDE (account_id, anomaly_score);
 END;
 GO
-
--- 2. IMMUTABLE INVESTIGATION AUDIT LOG
 IF OBJECT_ID('dbo.investigation_audit_log', 'U') IS NULL
 BEGIN
     CREATE TABLE dbo.investigation_audit_log
@@ -52,8 +48,6 @@ BEGIN
         ON dbo.investigation_audit_log(account_id, billing_month_start, investigated_at DESC);
 END;
 GO
-
--- 3. IMMUTABLE ALERT STATUS HISTORY
 IF OBJECT_ID('dbo.leakage_alert_history', 'U') IS NULL
 BEGIN
     CREATE TABLE dbo.leakage_alert_history
@@ -74,8 +68,6 @@ BEGIN
         ON dbo.leakage_alert_history(alert_id, changed_at DESC);
 END;
 GO
-
--- 4. LEAST-PRIVILEGE GRANTS FOR APPEND-ONLY HISTORY & ML SCORES
 IF EXISTS (SELECT 1 FROM sys.database_principals WHERE name = 'agent_readonly')
 BEGIN
     GRANT SELECT ON OBJECT::dbo.ml_anomaly_scores TO agent_readonly;
@@ -95,8 +87,4 @@ BEGIN
 END;
 GO
 
--- 5. CANONICAL ML FEATURE DEFINITION MOVED
--- Note: dbo.vw_account_month_ml_features is now canonically defined as a
--- wrapper over dbo.fn_account_month_ml_features(@as_of_date) in:
---   database/05_schema_v1_2_point_in_time_and_history.sql
--- Duplicate view definitions were removed to prevent business-logic drift.
+-- Canonical dbo.vw_account_month_ml_features lives in 05_schema_v1_2_point_in_time_and_history.sql.

@@ -7,7 +7,6 @@ SET XACT_ABORT ON;
 BEGIN TRY
     BEGIN TRANSACTION;
 
-    -- 1. ORGANIZATIONS & AUTH TABLES
     IF OBJECT_ID('dbo.organizations', 'U') IS NULL
     BEGIN
         CREATE TABLE dbo.organizations
@@ -69,7 +68,6 @@ BEGIN TRY
         CREATE INDEX IX_refresh_tokens_user_org ON dbo.refresh_tokens(user_id, org_id, revoked_at);
     END;
 
-    -- 2. DEFAULT DEVELOPMENT ORGANIZATION (NO EMBEDDED USER CREDENTIALS)
     IF NOT EXISTS (SELECT 1 FROM dbo.organizations WHERE slug = 'default-dev-org')
     BEGIN
         INSERT INTO dbo.organizations (name, slug, status)
@@ -84,14 +82,11 @@ BEGIN TRY
         THROW 50002, 'Failed to resolve default-dev-org org_id.', 1;
     END;
 
-    -- 3. DROP EXISTING RLS POLICY BEFORE ALTERING TENANT TABLES (IDEMPOTENT)
     IF EXISTS (SELECT 1 FROM sys.security_policies WHERE name = 'TenantIsolationPolicy' AND schema_id = SCHEMA_ID('security'))
     BEGIN
         EXEC sys.sp_executesql N'DROP SECURITY POLICY security.TenantIsolationPolicy;';
     END;
 
-    -- 4. ADD/VALIDATE org_id, FK, AND INDEX ON ALL TENANT-OWNED BUSINESS TABLES
-    -- 4a. dbo.accounts
     IF OBJECT_ID('dbo.accounts', 'U') IS NOT NULL
     BEGIN
         IF COL_LENGTH('dbo.accounts', 'org_id') IS NULL
@@ -131,8 +126,7 @@ BEGIN TRY
             THROW 50007, 'Incompatible IX_accounts_org_id definition on dbo.accounts.', 1;
     END;
 
-    -- 4b. Parent-chain backfill for all account/invoice/payment/alert-owned child tables
-    --     (no silent fallback to @default_org_id; orphaned rows fail with THROW 50003)
+    -- Orphaned child rows fail with THROW 50003 instead of falling back to @default_org_id
     DECLARE @child_tables TABLE (
         seq INT IDENTITY(1,1),
         tbl SYSNAME,
@@ -245,7 +239,6 @@ BEGIN TRY
     CLOSE cur;
     DEALLOCATE cur;
 
-    -- 5. ROW-LEVEL SECURITY (RLS) WITHOUT SESSION_CONTEXT ADMIN BYPASS
     IF SCHEMA_ID('security') IS NULL
     BEGIN
         EXEC sys.sp_executesql N'CREATE SCHEMA security;';
@@ -294,7 +287,6 @@ BEGIN TRY
     WITH (STATE = ON);
     ';
 
-    -- 6. DEDICATED AUTH STORED PROCEDURES (EXECUTE AS OWNER) FOR PRE-ORG AUTH LOOKUPS
     EXEC sys.sp_executesql N'
     CREATE OR ALTER PROCEDURE dbo.usp_auth_login_lookup
         @email VARCHAR(255),
@@ -407,7 +399,6 @@ BEGIN TRY
     END;
     ';
 
-    -- 7. LEAST-PRIVILEGE GRANTS & EXPLICIT DENIES
     IF DATABASE_PRINCIPAL_ID('db_auth_service') IS NULL
         CREATE ROLE db_auth_service;
 

@@ -16,6 +16,7 @@ SQL_LEAK_TYPES = (
     "underbilling_overage",
     "expired_discount_applied",
     "duplicate_invoice_charge",
+    "payment_shortfall",
 )
 ML_LEAK_TYPES = ("anomalous_refund_spike",)
 

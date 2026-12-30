@@ -181,9 +181,11 @@ def test_refund_summary_uses_anomalies_and_separates_currencies():
             {"currency_code": "INR", "cnt": 1, "est_amount": 9000.0},
             {"currency_code": "USD", "cnt": 1, "est_amount": 400.0},
         ],
+        [{"currency_code": "INR", "cnt": 1, "est_amount": 250.0}],
     ]
     with patch("src.agents.sql_tools._execute_parameterized_select", side_effect=side_effects) as spy_sel:
         summary = fetch_leak_summary_metrics(org_id=1, allow_unrestricted=True)
+    assert summary["payment_shortfall"]["cnt"] == 1
 
     # Confirm 4th query targets dbo.leakage_alerts (not raw dbo.refunds)
     fourth_sql = spy_sel.call_args_list[3].args[0]

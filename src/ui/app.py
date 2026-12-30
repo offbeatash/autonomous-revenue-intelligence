@@ -63,16 +63,18 @@ try:
     summary_res.raise_for_status()
     summary = summary_res.json()
 
-    c1, c2, c3, c4 = st.columns(4)
+    c1, c2, c3, c4, c5 = st.columns(5)
     ub = summary.get("underbilling_overage", {})
     ed = summary.get("expired_discount_applied", {})
     di = summary.get("duplicate_invoice_charge", {})
     ar = summary.get("anomalous_refund_spike", {})
+    ps = summary.get("payment_shortfall", {})
 
     c1.metric("Underbilling Overages", f"{ub.get('cnt', 0)} cases", _format_summary_metric(ub))
     c2.metric("Expired Discounts", f"{ed.get('cnt', 0)} cases", _format_summary_metric(ed))
     c3.metric("Duplicate Invoices", f"{di.get('cnt', 0)} cases", _format_summary_metric(di))
     c4.metric("Refund Spikes", f"{ar.get('cnt', 0)} cases", _format_summary_metric(ar))
+    c5.metric("Payment Shortfalls", f"{ps.get('cnt', 0)} cases", _format_summary_metric(ps))
 except Exception as exc:
     st.warning(f"Could not load /leaks/summary from {API_BASE_URL}: {exc}")
 
@@ -136,6 +138,7 @@ with tab_investigate:
                 "expired_discount_applied",
                 "duplicate_invoice_charge",
                 "anomalous_refund_spike",
+                "payment_shortfall",
             ],
         )
 
@@ -183,3 +186,41 @@ with tab_investigate:
                 st.json(report)
         except Exception as exc:
             st.error(f"Investigation failed: {exc}")
+
+    st.divider()
+    st.markdown("**Asynchronous Narrative Job**")
+    if st.button("Queue Async Investigation Job"):
+        try:
+            job_res = requests.post(
+                f"{API_BASE_URL}/investigations/jobs",
+                json={
+                    "leak_type": leak_type,
+                    "account_id": int(account_id),
+                    "billing_month_start": billing_month_start.strip(),
+                },
+                headers=HEADERS,
+                timeout=15,
+            )
+            job_res.raise_for_status()
+            st.session_state["last_job_id"] = job_res.json()["job_id"]
+            st.info(f"Job queued: {st.session_state['last_job_id']} (status={job_res.json().get('status')})")
+        except Exception as exc:
+            st.error(f"Failed to queue async job: {exc}")
+
+    if st.session_state.get("last_job_id"):
+        if st.button("Refresh Async Job Status"):
+            try:
+                st_res = requests.get(
+                    f"{API_BASE_URL}/investigations/jobs/{st.session_state['last_job_id']}",
+                    headers=HEADERS,
+                    timeout=15,
+                )
+                st_res.raise_for_status()
+                job_data = st_res.json()
+                st.write(f"Status: `{job_data.get('status')}`")
+                if job_data.get("status") == "completed" and job_data.get("result"):
+                    st.success(job_data["result"].get("executive_summary", "Completed."))
+                elif job_data.get("status") == "failed":
+                    st.error(f"Job failed: {job_data.get('error_message')}")
+            except Exception as exc:
+                st.error(f"Could not fetch job status: {exc}")

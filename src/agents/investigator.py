@@ -16,6 +16,7 @@ SINGLE_LEAK_TYPES = (
     "expired_discount_applied",
     "duplicate_invoice_charge",
     "anomalous_refund_spike",
+    "payment_shortfall",
 )
 SUPPORTED_LEAK_TYPES = set(SINGLE_LEAK_TYPES) | {"all"}
 
@@ -325,6 +326,33 @@ def _evaluate_single_leak_type(
                 exposure += leak_disc
                 _add_detail(inv_id, leak_disc, [f"invoice:{inv_id}"], severity="medium")
 
+        elif leak_type == "payment_shortfall":
+            if excluded_duplicate_invoice_ids and inv_id in excluded_duplicate_invoice_ids:
+                continue
+            inv_status = str(inv.get("status") or "").lower()
+            if inv_status == "draft":
+                continue
+            paid_amt = succeeded_by_inv.get(inv_id, Decimal("0.00"))
+            shortfall = _quantize_money(total_amt - paid_amt)
+            # Exclude shortfalls covered by processed/approved refunds or non-overdue open invoices
+            inv_refund_total = sum(
+                (
+                    _to_dec(r.get("refund_amount"))
+                    for r in refunds
+                    if r.get("invoice_id") == inv_id and str(r.get("status") or "").lower() in {"approved", "processed"}
+                ),
+                Decimal("0.00"),
+            )
+            net_shortfall = _quantize_money(shortfall - inv_refund_total)
+            is_overdue_or_settled_short = inv_status in {"overdue", "partially_paid", "paid"}
+            if is_overdue_or_settled_short and net_shortfall > TOLERANCE:
+                findings.append(
+                    f"Payment shortfall on {inv_num} (status={inv_status}): total={currency} {total_amt:.2f}, "
+                    f"succeeded_paid={currency} {paid_amt:.2f}, shortfall={currency} {net_shortfall:.2f}."
+                )
+                exposure += net_shortfall
+                _add_detail(inv_id, net_shortfall, [f"invoice:{inv_id}"], severity="medium")
+
     if leak_type == "anomalous_refund_spike":
         inv_total = sum(
             (_to_dec(i.get("total_amount")) for i in sorted_invoices),
@@ -520,7 +548,7 @@ def _build_single_currency_report(
                 currency,
                 account_id=account_id,
                 as_of_date=as_of_date,
-                excluded_duplicate_invoice_ids=duplicate_invoice_ids if lt == "expired_discount_applied" else None,
+                excluded_duplicate_invoice_ids=duplicate_invoice_ids if lt in {"expired_discount_applied", "payment_shortfall"} else None,
             )
             breakdown[lt] = float(_quantize_money(lt_exp))
             estimated_exposure += lt_exp

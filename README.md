@@ -8,8 +8,10 @@ A **B2B SaaS Revenue Leakage Detection & Investigation Platform** built on **Mic
 
 ## Architecture Summary
 
-* **Deterministic Rule Engine:** SQL views (`dbo.vw_monthly_usage_vs_billing`, `dbo.vw_expired_discount_leaks`, `dbo.vw_duplicate_invoice_leaks`, `dbo.vw_payment_reconciliation`) and `src/agents/investigator.py` detect underbilling, expired discounts, duplicate charges, and reconciliation gaps.
-* **Out-of-Sample ML Pipeline:** `dbo.fn_account_month_ml_features(@as_of_date)` + `src/detection/anomaly_detector.py` train and score per-currency `StandardScaler` + `IsolationForest` models (`iforest-v2`, `ml-features-v2`) strictly on training months (`< 2026-07-01`) with point-in-time `refunded_at` / `issued_at` cutoffs.
+* **Deterministic Rule Engine (5 Categories):** SQL views and `src/agents/investigator.py` detect `underbilling_overage`, `expired_discount_applied`, `duplicate_invoice_charge`, `anomalous_refund_spike`, and `payment_shortfall` with evidence verification.
+* **Out-of-Sample ML & Drift Monitoring:** `dbo.fn_account_month_ml_features(@as_of_date)` + `src/detection/anomaly_detector.py` train/score per-currency `IsolationForest` models (`iforest-v2`), monitored via PSI/KS drift checks (`src/monitoring/drift.py`, [docs/MODEL_CARD.md](docs/MODEL_CARD.md)).
+* **Bounded Tool Loop & Claim Grounding:** Ambiguous cases use `src/agents/tool_registry.py` (max 3 iterations, allowlisted read-only tools) and `src/agents/claim_verifier.py` (rejects ungrounded numbers, dates, currencies, or invented evidence IDs) with deterministic fallback.
+* **Observability, Async Jobs & Power BI:** `src/observability/logger.py` (JSON logs, correlation IDs, redaction, `dbo.application_events`), `src/jobs/investigation_jobs.py` (`POST /investigations/jobs`, `GET /investigations/jobs/{job_id}`), and `powerbi/` SQL views + DAX measures (`07_schema_p1_observability_and_jobs.sql`).
 * **Multi-Tenant Auth & RLS (v1.3):** Argon2 password hashing, short-lived JWT access tokens, SHA-256 hashed rotating refresh tokens with replay detection, role-based access (`admin`, `analyst`, `viewer`), dedicated `db_auth_service` database role, and SQL Server Row-Level Security (`security.TenantIsolationPolicy` on all 13 tenant-owned tables via `SESSION_CONTEXT('org_id')`, with no `SESSION_CONTEXT` admin bypass).
 * **Single-Shot Grounded Narrative:** `src/agents/narrative_agent.py` (optional Groq/OpenAI-compatible endpoint, no autonomous tool calling) sanitizes untrusted DB text and falls back to deterministic text if any ungrounded number, date, or ISO-4217 currency appears.
 
@@ -106,7 +108,7 @@ docker compose --profile mssql up --build
 
 * **Unit, API, Security & Generator Tests (runs in CI without SQL Server):**
   ```bash
-  pytest tests/test_guards_and_report.py tests/test_point_in_time_and_currency.py tests/test_auth_and_security.py -v
+  pytest tests/test_guards_and_report.py tests/test_point_in_time_and_currency.py tests/test_auth_and_security.py tests/test_evaluation_v2.py tests/test_tool_loop_and_claims.py tests/test_observability_and_jobs.py tests/test_drift_monitoring.py -v
   ```
 * **Live DB Security Test:** `test_live_db_agent_readonly_cannot_read_evaluation` runs automatically when `MSSQL_AGENT_PASSWORD` is configured.
 * **Real SQL Server Integration Tests (disposable `RevenueIntelligenceDB_Test`, also runs in GitHub Actions `mssql-integration-tests` job):**

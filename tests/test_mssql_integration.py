@@ -220,7 +220,6 @@ def test_mssql_migration_v1_2_and_rollback(isolated_mssql_db):
             )
         )
 
-        # 1st migration execution
         _exec_sql_script(conn, Path("database/05_schema_v1_2_point_in_time_and_history.sql"), TEST_DB_NAME)
 
         versions = conn.execute(text("SELECT version FROM dbo.schema_migrations ORDER BY version")).scalars().all()
@@ -231,14 +230,12 @@ def test_mssql_migration_v1_2_and_rollback(isolated_mssql_db):
         ).scalar()
         assert backfilled_curr == "INR"
 
-        # 2nd migration execution (idempotency)
         _exec_sql_script(conn, Path("database/05_schema_v1_2_point_in_time_and_history.sql"), TEST_DB_NAME)
         v12_cnt = conn.execute(
             text("SELECT COUNT(*) FROM dbo.schema_migrations WHERE version = '1.2'")
         ).scalar()
         assert v12_cnt == 1
 
-        # Simulated failure rollback test
         with pytest.raises(Exception):
             conn.execute(
                 text(
@@ -472,20 +469,17 @@ def test_mssql_auth_rls_and_cross_tenant_isolation(isolated_mssql_db, monkeypatc
     monkeypatch.setenv("JWT_SECRET_KEY", "integration-test-jwt-secret-key-at-least-32-bytes")
     with isolated_mssql_db.connect() as conn:
         _exec_sql_script(conn, Path("database/06_schema_v1_3_auth_and_tenancy.sql"), TEST_DB_NAME)
-        # Idempotent 2nd execution of 06
         _exec_sql_script(conn, Path("database/06_schema_v1_3_auth_and_tenancy.sql"), TEST_DB_NAME)
 
         v13 = conn.execute(text("SELECT COUNT(*) FROM dbo.schema_migrations WHERE version = '1.3'")).scalar()
         assert v13 == 1
 
-    # Point sql_tools.get_engine_cached to isolated_mssql_db for API + auth calls
     with (
         patch("src.auth.security.get_engine_cached", return_value=isolated_mssql_db),
         patch("src.agents.sql_tools.get_engine_cached", return_value=isolated_mssql_db),
     ):
         client = TestClient(app)
 
-        # Register Org A and Org B
         reg_a = client.post(
             "/auth/register",
             json={"email": "admin_a@orga.com", "password": "PasswordA!2026", "org_name": "Org Alpha"},
@@ -495,7 +489,6 @@ def test_mssql_auth_rls_and_cross_tenant_isolation(isolated_mssql_db, monkeypatc
         ref_a = reg_a.json()["refresh_token"]
         org_a = reg_a.json()["org_id"]
 
-        # Duplicate registration fails with 409
         dup_a = client.post(
             "/auth/register",
             json={"email": "admin_a@orga.com", "password": "PasswordA!2026", "org_name": "Org Alpha 2"},
@@ -510,19 +503,16 @@ def test_mssql_auth_rls_and_cross_tenant_isolation(isolated_mssql_db, monkeypatc
         tok_b = reg_b.json()["access_token"]
         org_b = reg_b.json()["org_id"]
 
-        # Refresh rotation + replay detection
         ref_resp = client.post("/auth/refresh", json={"refresh_token": ref_a})
         assert ref_resp.status_code == 200
         new_ref_a = ref_resp.json()["refresh_token"]
         assert new_ref_a != ref_a
 
-        # Replay of old ref_a must fail with 401 and revoke session
         replay_resp = client.post("/auth/refresh", json={"refresh_token": ref_a})
         assert replay_resp.status_code == 401
         revoked_new = client.post("/auth/refresh", json={"refresh_token": new_ref_a})
         assert revoked_new.status_code == 401
 
-        # Create one account + alert in Org A and one account + alert in Org B
         with isolated_mssql_db.connect() as conn:
             conn.execute(text("EXEC sys.sp_set_session_context @key = N'is_system_admin', @value = 1"))
             acct_a = conn.execute(
@@ -548,7 +538,6 @@ def test_mssql_auth_rls_and_cross_tenant_isolation(isolated_mssql_db, monkeypatc
         hdr_a = {"Authorization": f"Bearer {tok_a}"}
         hdr_b = {"Authorization": f"Bearer {tok_b}"}
 
-        # Cross-tenant isolation: Org A cannot investigate, read alerts, or patch alerts of Org B
         assert client.post(
             "/investigate",
             headers=hdr_a,
@@ -561,14 +550,12 @@ def test_mssql_auth_rls_and_cross_tenant_isolation(isolated_mssql_db, monkeypatc
         ).status_code == 404
         assert client.get(f"/alerts/{alert_b}/history", headers=hdr_a).status_code == 404
 
-        # Org B CAN patch its own alert and read its own alert history
         patch_b = client.patch(f"/alerts/{alert_b}", headers=hdr_b, json={"status": "acknowledged"})
         assert patch_b.status_code == 200
         hist_b = client.get(f"/alerts/{alert_b}/history", headers=hdr_b)
         assert hist_b.status_code == 200
         assert hist_b.json()["count"] == 1
 
-        # Org A CAN investigate its own account end-to-end under SQL Server RLS
         inv_a = client.post(
             "/investigate",
             headers=hdr_a,
@@ -578,10 +565,6 @@ def test_mssql_auth_rls_and_cross_tenant_isolation(isolated_mssql_db, monkeypatc
         assert inv_a.json()["account_id"] == acct_a
 
         # Verify SQL Server RLS on non-privileged principals (sa/db_owner bypasses RLS for ETL/migrations)
-        # Create real least-privilege database users in RevenueIntelligenceDB_Test:
-        # 1) test_agent_ro (SELECT on dbo + explicit DENYs from 06)
-        # 2) test_alert_wr (SELECT/INSERT/UPDATE on leakage_alerts/history + explicit DENYs from 06)
-        # 3) test_auth_svc (member of db_auth_service only)
         with isolated_mssql_db.connect() as conn:
             conn.execute(
                 text(
@@ -630,13 +613,11 @@ def test_mssql_auth_rls_and_cross_tenant_isolation(isolated_mssql_db, monkeypatc
                 {"ob": org_b, "ab": acct_b},
             )
 
-            # 1. Ordinary principal CANNOT bypass RLS via sp_set_session_context('is_system_admin', 1)
             conn.execute(text("EXECUTE AS USER = 'test_agent_ro';"))
             try:
                 conn.execute(text("EXEC sys.sp_set_session_context @key = N'is_system_admin', @value = 1"))
                 conn.execute(text("EXEC sys.sp_set_session_context @key = N'org_id', @value = :oa"), {"oa": org_a})
 
-                # Tenant A cannot read Tenant B's accounts, invoices, or audit logs even with is_system_admin=1
                 seen_accts = conn.execute(text("SELECT account_id FROM dbo.accounts")).scalars().all()
                 assert acct_b not in seen_accts
                 assert seen_accts == [acct_a]
@@ -646,26 +627,21 @@ def test_mssql_auth_rls_and_cross_tenant_isolation(isolated_mssql_db, monkeypatc
 
                 assert conn.execute(text("SELECT COUNT(*) FROM dbo.investigation_audit_log WHERE account_id = :a"), {"a": acct_a}).scalar() >= 1
 
-                # Switch SESSION_CONTEXT to org_b -> must NOT see org_a's audit log
                 conn.execute(text("EXEC sys.sp_set_session_context @key = N'org_id', @value = :ob"), {"ob": org_b})
                 assert conn.execute(text("SELECT COUNT(*) FROM dbo.investigation_audit_log WHERE account_id = :a"), {"a": acct_a}).scalar() == 0
 
-                # test_agent_ro cannot read users, memberships, or refresh_tokens
                 for restricted_tbl in ("dbo.users", "dbo.organization_memberships", "dbo.refresh_tokens"):
                     with pytest.raises(Exception):
                         conn.execute(text(f"SELECT COUNT(*) FROM {restricted_tbl}")).scalar()
             finally:
                 conn.execute(text("REVERT;"))
 
-            # 2. test_alert_wr: block predicates prevent cross-tenant INSERT, UPDATE, and tenant reassignment
             conn.execute(text("EXECUTE AS USER = 'test_alert_wr';"))
             try:
                 conn.execute(text("EXEC sys.sp_set_session_context @key = N'org_id', @value = :oa"), {"oa": org_a})
 
-                # Cannot read Tenant B's alert
                 assert conn.execute(text("SELECT COUNT(*) FROM dbo.leakage_alerts WHERE alert_id = :ab"), {"ab": alert_b}).scalar() == 0
 
-                # Cross-tenant INSERT (org_id = org_b while session is org_a) must be blocked by RLS BLOCK PREDICATE
                 with pytest.raises(Exception):
                     conn.execute(
                         text(
@@ -677,7 +653,6 @@ def test_mssql_auth_rls_and_cross_tenant_isolation(isolated_mssql_db, monkeypatc
                         {"ob": org_b, "ab": acct_b},
                     )
 
-                # Insert own org_a alert, then attempt tenant reassignment (UPDATE org_id = org_b) -> must be blocked
                 conn.execute(
                     text(
                         """
@@ -693,7 +668,6 @@ def test_mssql_auth_rls_and_cross_tenant_isolation(isolated_mssql_db, monkeypatc
                         {"ob": org_b},
                     )
 
-                # test_alert_wr cannot modify users or refresh_tokens
                 with pytest.raises(Exception):
                     conn.execute(text("UPDATE dbo.users SET is_active = 0 WHERE 1 = 0"))
                 with pytest.raises(Exception):
@@ -701,7 +675,6 @@ def test_mssql_auth_rls_and_cross_tenant_isolation(isolated_mssql_db, monkeypatc
             finally:
                 conn.execute(text("REVERT;"))
 
-            # 3. test_auth_svc: Tenant A session cannot read Tenant B's memberships or refresh_tokens
             conn.execute(text("EXECUTE AS USER = 'test_auth_svc';"))
             try:
                 conn.execute(text("EXEC sys.sp_set_session_context @key = N'org_id', @value = :oa"), {"oa": org_a})
@@ -712,7 +685,6 @@ def test_mssql_auth_rls_and_cross_tenant_isolation(isolated_mssql_db, monkeypatc
             finally:
                 conn.execute(text("REVERT;"))
 
-            # Reused connection with no org_id must NOT see Org A's account for non-sysadmin principal
             conn.execute(text("EXECUTE AS USER = 'test_agent_ro';"))
             try:
                 conn.execute(text("EXEC sys.sp_set_session_context @key = N'org_id', @value = NULL"))
@@ -721,7 +693,6 @@ def test_mssql_auth_rls_and_cross_tenant_isolation(isolated_mssql_db, monkeypatc
             finally:
                 conn.execute(text("REVERT;"))
 
-        # --- ACTUAL SQL LOGINS (SEPARATE POOLED ENGINES, NOT EXECUTE AS USER) ---
         base_url = isolated_mssql_db.url
         login_defs = [
             ("ari_test_ro", "TestRoPass!2026"),
@@ -768,7 +739,6 @@ def test_mssql_auth_rls_and_cross_tenant_isolation(isolated_mssql_db, monkeypatc
                     )
                 )
 
-            # 1. Actual SQL login ari_test_ro with pool_size=1: Tenant A -> reset -> unauthenticated sees 0 rows
             with ro_eng.connect() as c1:
                 c1.execute(text("EXEC sys.sp_set_session_context @key = N'org_id', @value = :oa"), {"oa": org_a})
                 assert c1.execute(text("SELECT account_id FROM dbo.accounts")).scalars().all() == [acct_a]
@@ -776,20 +746,17 @@ def test_mssql_auth_rls_and_cross_tenant_isolation(isolated_mssql_db, monkeypatc
             with ro_eng.connect() as c2:
                 assert c2.execute(text("SELECT account_id FROM dbo.accounts")).scalars().all() == []
 
-            # 2. Actual SQL login ari_test_aw: cross-tenant DELETE blocked by RLS
             with aw_eng.begin() as caw:
                 caw.execute(text("EXEC sys.sp_set_session_context @key = N'org_id', @value = :oa"), {"oa": org_a})
                 del_res = caw.execute(text("DELETE FROM dbo.leakage_alerts WHERE alert_id = :ab"), {"ab": alert_b})
                 assert del_res.rowcount == 0
 
-            # 3. Actual SQL login ari_test_auth: can call usp_auth_login_lookup, cannot read dbo.accounts
             with auth_eng.connect() as cauth:
                 login_row = cauth.execute(text("EXEC dbo.usp_auth_login_lookup @email = 'admin_a@orga.com'")).mappings().first()
                 assert login_row is not None and login_row["org_id"] == org_a
                 with pytest.raises(Exception):
                     cauth.execute(text("SELECT COUNT(*) FROM dbo.accounts")).scalar()
 
-            # 4. Verify 06 rollback behavior on simulated failure
             with isolated_mssql_db.connect() as rconn:
                 with pytest.raises(Exception):
                     rconn.execute(
@@ -848,7 +815,6 @@ def test_mssql_migration_06_rejects_mismatched_child_org_id_and_rolls_back(isola
             with pytest.raises(Exception, match="Mismatched non-NULL org_id"):
                 _exec_sql_script(conn, Path("database/06_schema_v1_3_auth_and_tenancy.sql"), TEST_DB_NAME)
 
-            # Original mismatched row remains intact (rolled back) and RLS policy is still ON
             still_org_a = conn.execute(text("SELECT org_id FROM dbo.invoices WHERE invoice_id = :iid"), {"iid": inv_id}).scalar_one()
             assert still_org_a == org_a
             rls_enabled = conn.execute(text("SELECT is_enabled FROM sys.security_policies WHERE name = 'TenantIsolationPolicy'")).scalar_one()
@@ -858,5 +824,41 @@ def test_mssql_migration_06_rejects_mismatched_child_org_id_and_rolls_back(isola
             conn.execute(text("UPDATE dbo.invoices SET org_id = :ob WHERE invoice_id = :iid"), {"ob": org_b, "iid": inv_id})
             conn.execute(text("ALTER SECURITY POLICY security.TenantIsolationPolicy WITH (STATE = ON);"))
 
-        # Valid rerun succeeds after repairing the mismatch
         _exec_sql_script(conn, Path("database/06_schema_v1_3_auth_and_tenancy.sql"), TEST_DB_NAME)
+
+
+def test_mssql_migration_07_observability_jobs_rls_and_pbi_views(isolated_mssql_db):
+    with isolated_mssql_db.connect() as conn:
+        _exec_sql_script(conn, Path("database/07_schema_p1_observability_and_jobs.sql"), TEST_DB_NAME)
+        _exec_sql_script(conn, Path("database/07_schema_p1_observability_and_jobs.sql"), TEST_DB_NAME)
+
+        assert conn.execute(text("SELECT COUNT(*) FROM dbo.schema_migrations WHERE version = '1.4'")).scalar() == 1
+
+        for vw in ("dbo.vw_pbi_leakage_overview", "dbo.vw_pbi_reconciliation_status", "dbo.vw_pbi_model_monitoring"):
+            conn.execute(text(f"SELECT TOP (1) * FROM {vw}")).fetchall()
+
+        org_a = conn.execute(text("SELECT TOP (1) org_id FROM dbo.organizations WHERE slug <> 'default-dev-org' ORDER BY org_id ASC")).scalar_one()
+        org_b = conn.execute(text("SELECT TOP (1) org_id FROM dbo.organizations WHERE slug <> 'default-dev-org' ORDER BY org_id DESC")).scalar_one()
+        acct_a = conn.execute(text("SELECT TOP (1) account_id FROM dbo.accounts WHERE org_id = :oa"), {"oa": org_a}).scalar_one()
+
+        from src.jobs.investigation_jobs import create_investigation_job, get_investigation_job
+        from src.observability.logger import record_application_event
+
+        job, created = create_investigation_job(
+            org_id=org_a, account_id=acct_a, billing_month_start="2026-09-01",
+            leak_type="all", created_by="user:1:admin_a@orga.com", idempotency_key="mssql_p1_job_1",
+            engine=isolated_mssql_db,
+        )
+        assert created is True
+        assert get_investigation_job(job["job_id"], org_id=org_a, engine=isolated_mssql_db) is not None
+        assert get_investigation_job(job["job_id"], org_id=org_b, engine=isolated_mssql_db) is None
+
+        assert record_application_event("p1_test", "mssql_integration", org_id=org_a, engine=isolated_mssql_db) is True
+
+        conn.execute(text("EXECUTE AS USER = 'test_agent_ro';"))
+        try:
+            conn.execute(text("EXEC sys.sp_set_session_context @key = N'org_id', @value = :ob"), {"ob": org_b})
+            assert conn.execute(text("SELECT COUNT(*) FROM dbo.investigation_jobs WHERE job_id = :jid"), {"jid": job["job_id"]}).scalar() == 0
+            assert conn.execute(text("SELECT COUNT(*) FROM dbo.application_events WHERE org_id = :oa"), {"oa": org_a}).scalar() == 0
+        finally:
+            conn.execute(text("REVERT;"))

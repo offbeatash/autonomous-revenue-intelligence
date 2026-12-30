@@ -72,6 +72,7 @@ class GeneratedDatasetV2:
     payments: pd.DataFrame
     refunds: pd.DataFrame
     ground_truth: pd.DataFrame
+    hard_negatives: pd.DataFrame
 
 
 def validate_no_ground_truth_leakage(
@@ -120,6 +121,7 @@ def generate_synthetic_dataset_v2(
     payment_rows = []
     refund_rows = []
     gt_rows = []
+    hn_rows = []
 
     inv_seq = 1
     line_seq = 1
@@ -248,6 +250,8 @@ def generate_synthetic_dataset_v2(
             split = _split_for_month(m_start)
 
             delayed_ingestion = (aid % 7 == 0 and m_start >= date(2026, 8, 1))
+            month_peak_seats = 0
+            month_total_api = 0
             for d_offset in range(days_in_m):
                 ev_date = m_start + timedelta(days=d_offset)
                 ingest_delay_days = rng.randint(1, 5) if delayed_ingestion else rng.randint(0, 1)
@@ -261,7 +265,11 @@ def generate_synthetic_dataset_v2(
 
                 seat_mult = 1.25 if distribution_shift and split == "test" else 1.0
                 active_seats = int(plan["included_seats"] * seat_mult) + int(np_rng.integers(0, 4))
+                if ing_status == "processed":
+                    month_peak_seats = max(month_peak_seats, active_seats)
                 api_calls = int(plan["included_api_calls"] / days_in_m) + int(np_rng.integers(0, 5000))
+                if ing_status == "processed":
+                    month_total_api += api_calls
 
                 usage_rows.append(
                     {
@@ -292,7 +300,12 @@ def generate_synthetic_dataset_v2(
             eff_end = date(2026, 8, 14) if (aid == 4 and m_start == date(2026, 7, 1)) else m_end
             base_amt = _q4(plan["base_monthly_price"] * Decimal("0.5")) if eff_start != m_start else plan["base_monthly_price"]
 
-            overage_amt = _q4(Decimal(str(rng.randint(0, 3))) * plan["extra_seat_price"])
+            extra_seats_used = max(0, month_peak_seats - int(plan["included_seats"]))
+            extra_api_blocks = max(0, (month_total_api - int(plan["included_api_calls"])) // 1000)
+            overage_amt = _q4(
+                Decimal(str(extra_seats_used)) * plan["extra_seat_price"]
+                + Decimal(str(extra_api_blocks)) * plan["overage_rate_per_1k"]
+            )
             disc_amt = _q4(base_amt * Decimal("0.10")) if (aid % 4 == 0 and m_start < date(2026, 4, 1)) else Decimal("0.0000")
             tax_rate = Decimal("0.1000") if is_usd else Decimal("0.1800")
             issued_at = datetime.combine(eff_end, datetime.min.time()) + timedelta(hours=6)
@@ -306,6 +319,62 @@ def generate_synthetic_dataset_v2(
                 _add_invoice_and_payment(
                     aid, aid, eff_start, eff_end, _q4(Decimal("2500.0000")), Decimal("0.0000"),
                     Decimal("0.0000"), tax_rate, currency, issued_at + timedelta(hours=2),
+                )
+                hn_rows.append(
+                    {
+                        "scenario_id": f"HN_ADDON_INVOICE_{aid}_{m_start.strftime('%Y%m')}",
+                        "account_id": aid,
+                        "billing_month_start": m_start.isoformat(),
+                        "expected_classification": "legitimate",
+                        "reason": "Separate legitimate add-on invoice in the same billing period.",
+                        "relevant_evidence": "distinct_base_amount_invoice",
+                        "expected_behavior": "not_flagged_as_duplicate_invoice",
+                    }
+                )
+
+            if eff_start != m_start:
+                hn_rows.append(
+                    {
+                        "scenario_id": f"HN_MID_PERIOD_PRORATION_{aid}_{m_start.strftime('%Y%m')}",
+                        "account_id": aid,
+                        "billing_month_start": m_start.isoformat(),
+                        "expected_classification": "legitimate",
+                        "reason": "Mid-period prorated billing (50% base fee) for partial month.",
+                        "relevant_evidence": "prorated_billing_period",
+                        "expected_behavior": "not_flagged_as_underbilling",
+                    }
+                )
+
+            # Positive 5th category: payment_shortfall (partially_paid overdue invoice)
+            if aid in {2, 7} and m_start >= date(2026, 9, 1):
+                invoice_rows[-1]["status"] = "partially_paid"
+                paid_partial = _q4(total_amt * Decimal("0.60"))
+                payment_rows[-1]["amount_paid"] = paid_partial
+                shortfall_amt = _q4(total_amt - paid_partial)
+                gt_rows.append(
+                    {
+                        "scenario_key": f"SHORTFALL_{aid}_{m_start.strftime('%Y%m')}",
+                        "leak_type": "payment_shortfall",
+                        "account_id": aid,
+                        "invoice_id": inv_id,
+                        "expected_loss_amount": float(shortfall_amt),
+                        "evaluation_split": split,
+                    }
+                )
+            # Hard negative: non-overdue open invoice with approved credit adjustment
+            elif aid == 9 and m_start == date(2026, 9, 1):
+                invoice_rows[-1]["status"] = "open"
+                payment_rows[-1]["amount_paid"] = _q4(total_amt * Decimal("0.85"))
+                hn_rows.append(
+                    {
+                        "scenario_id": f"HN_OPEN_SCHEDULE_{aid}_{m_start.strftime('%Y%m')}",
+                        "account_id": aid,
+                        "billing_month_start": m_start.isoformat(),
+                        "expected_classification": "legitimate",
+                        "reason": "Open invoice within allowed net-30 payment schedule.",
+                        "relevant_evidence": "invoice_status_open",
+                        "expected_behavior": "not_flagged_as_payment_shortfall",
+                    }
                 )
 
             # Hard positive: subtle pricing drift (unknown anomaly not covered by deterministic rules)
@@ -374,6 +443,17 @@ def generate_synthetic_dataset_v2(
                     }
                 )
                 ref_seq += 1
+                hn_rows.append(
+                    {
+                        "scenario_id": f"HN_CHURN_REFUND_{aid}_{m_start.strftime('%Y%m')}",
+                        "account_id": aid,
+                        "billing_month_start": m_start.isoformat(),
+                        "expected_classification": "legitimate",
+                        "reason": "Verified seat downgrade credit approved by billing_support_lead.",
+                        "relevant_evidence": "verified_approver_low_ratio",
+                        "expected_behavior": "not_flagged_as_anomalous_refund",
+                    }
+                )
 
     return GeneratedDatasetV2(
         plans=pd.DataFrame(PLANS_V2),
@@ -387,4 +467,5 @@ def generate_synthetic_dataset_v2(
         payments=pd.DataFrame(payment_rows),
         refunds=pd.DataFrame(refund_rows),
         ground_truth=pd.DataFrame(gt_rows),
+        hard_negatives=pd.DataFrame(hn_rows),
     )

@@ -3,7 +3,7 @@ import logging
 import os
 import threading
 import time
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 import pandas as pd
 from pydantic import BaseModel, Field, field_validator
@@ -40,9 +40,36 @@ from src.detection.anomaly_detector import (
     is_flagged_refund_anomaly,
     score_ml_features,
 )
+from src.jobs.investigation_jobs import (
+    create_investigation_job,
+    execute_investigation_job,
+    get_investigation_job,
+)
+from src.observability.logger import (
+    configure_structured_logging,
+    correlation_id_var,
+    new_correlation_id,
+    request_id_var,
+)
 
+configure_structured_logging()
 logger = logging.getLogger(__name__)
-app = FastAPI(title="Autonomous Revenue Intelligence API", version="1.3.0")
+app = FastAPI(title="Autonomous Revenue Intelligence API", version="1.4.0")
+
+
+@app.middleware("http")
+async def correlation_middleware(request: Request, call_next):
+    corr = request.headers.get("X-Correlation-ID") or new_correlation_id()
+    req_id = new_correlation_id()
+    t1 = correlation_id_var.set(corr)
+    t2 = request_id_var.set(req_id)
+    try:
+        response = await call_next(request)
+        response.headers["X-Correlation-ID"] = corr
+        return response
+    finally:
+        correlation_id_var.reset(t1)
+        request_id_var.reset(t2)
 
 _ML_CACHE: dict[str, object] = {"ts": 0.0, "df": None, "key": None}
 _ML_CACHE_LOCK = threading.Lock()
@@ -54,6 +81,7 @@ VALID_LEAK_TYPES = {
     "expired_discount_applied",
     "duplicate_invoice_charge",
     "anomalous_refund_spike",
+    "payment_shortfall",
 }
 VALID_ALERT_STATUSES = {"open", "acknowledged", "resolved", "false_positive"}
 
@@ -544,6 +572,54 @@ def investigate(
             org_id=ctx.org_id,
         )
     return report
+
+
+class AsyncInvestigationJobRequest(InvestigationRequest):
+    idempotency_key: str | None = Field(default=None, max_length=150)
+
+
+@app.post("/investigations/jobs", status_code=202)
+def create_async_investigation_job(
+    req: AsyncInvestigationJobRequest,
+    background_tasks: BackgroundTasks,
+    ctx: AuthContext = Depends(require_roles("admin", "analyst")),
+):
+    if req.leak_type not in VALID_LEAK_TYPES:
+        raise HTTPException(status_code=400, detail="Unsupported leak_type")
+    _authorize_account_access(req.account_id, ctx)
+
+    job, created = create_investigation_job(
+        org_id=ctx.org_id,
+        account_id=req.account_id,
+        billing_month_start=req.billing_month_start,
+        leak_type=req.leak_type,
+        created_by=_actor_label(ctx),
+        idempotency_key=req.idempotency_key,
+        correlation_id=correlation_id_var.get(),
+    )
+    if created:
+        background_tasks.add_task(
+            execute_investigation_job,
+            job_id=job["job_id"],
+            org_id=ctx.org_id,
+            account_id=req.account_id,
+            billing_month_start=req.billing_month_start,
+            leak_type=req.leak_type,
+            created_by=_actor_label(ctx),
+            correlation_id=job.get("correlation_id"),
+        )
+    return job
+
+
+@app.get("/investigations/jobs/{job_id}")
+def get_async_investigation_job(
+    job_id: str,
+    ctx: AuthContext = Depends(require_roles("admin", "analyst", "viewer")),
+):
+    job = get_investigation_job(job_id=job_id, org_id=ctx.org_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Investigation job not found.")
+    return job
 
 
 @app.get("/investigate/account")
