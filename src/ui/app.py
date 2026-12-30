@@ -31,7 +31,7 @@ with st.sidebar:
         if st.button("Sign In"):
             try:
                 resp = requests.post(
-                    f"{API_BASE_URL}/auth/login",
+                    f"{API_BASE_URL}/v1/auth/login",
                     json={"email": login_email, "password": login_pw},
                     timeout=10,
                 )
@@ -59,7 +59,7 @@ def _format_summary_metric(metric: dict) -> str:
 
 
 try:
-    summary_res = requests.get(f"{API_BASE_URL}/leaks/summary", headers=HEADERS, timeout=10)
+    summary_res = requests.get(f"{API_BASE_URL}/v1/leaks/summary", headers=HEADERS, timeout=10)
     summary_res.raise_for_status()
     summary = summary_res.json()
 
@@ -86,7 +86,7 @@ tab_ml, tab_recon, tab_investigate = st.tabs(
 
 with tab_ml:
     try:
-        ml_res = requests.get(f"{API_BASE_URL}/ml/anomalies", params={"limit": 25}, headers=HEADERS, timeout=100)
+        ml_res = requests.get(f"{API_BASE_URL}/v1/ml/anomalies", params={"limit": 25}, headers=HEADERS, timeout=100)
         if ml_res.status_code == 503:
             st.warning("ML model artifact not found. Run batch training (`python -m src.detection.anomaly_detector`) first.")
         else:
@@ -108,7 +108,7 @@ with tab_ml:
 with tab_recon:
     try:
         rec_res = requests.get(
-            f"{API_BASE_URL}/reconciliation",
+            f"{API_BASE_URL}/v1/reconciliation",
             params={"only_discrepancies": True, "limit": 50},
             headers=HEADERS,
             timeout=15,
@@ -145,7 +145,7 @@ with tab_investigate:
     if st.button("Run Investigation", type="primary"):
         try:
             res = requests.post(
-                f"{API_BASE_URL}/investigate",
+                f"{API_BASE_URL}/v1/investigate",
                 json={
                     "leak_type": leak_type,
                     "account_id": int(account_id),
@@ -192,7 +192,7 @@ with tab_investigate:
     if st.button("Queue Async Investigation Job"):
         try:
             job_res = requests.post(
-                f"{API_BASE_URL}/investigations/jobs",
+                f"{API_BASE_URL}/v1/investigations/jobs",
                 json={
                     "leak_type": leak_type,
                     "account_id": int(account_id),
@@ -211,7 +211,7 @@ with tab_investigate:
         if st.button("Refresh Async Job Status"):
             try:
                 st_res = requests.get(
-                    f"{API_BASE_URL}/investigations/jobs/{st.session_state['last_job_id']}",
+                    f"{API_BASE_URL}/v1/investigations/jobs/{st.session_state['last_job_id']}",
                     headers=HEADERS,
                     timeout=15,
                 )

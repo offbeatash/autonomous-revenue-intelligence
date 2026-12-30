@@ -11,7 +11,7 @@ A **B2B SaaS Revenue Leakage Detection & Investigation Platform** built on **Mic
 * **Deterministic Rule Engine (5 Categories):** SQL views and `src/agents/investigator.py` detect `underbilling_overage`, `expired_discount_applied`, `duplicate_invoice_charge`, `anomalous_refund_spike`, and `payment_shortfall` with evidence verification.
 * **Out-of-Sample ML & Drift Monitoring:** `dbo.fn_account_month_ml_features(@as_of_date)` + `src/detection/anomaly_detector.py` train/score per-currency `IsolationForest` models (`iforest-v2`), monitored via PSI/KS drift checks (`src/monitoring/drift.py`, [docs/MODEL_CARD.md](docs/MODEL_CARD.md)).
 * **Bounded Tool Loop & Claim Grounding:** Ambiguous cases use `src/agents/tool_registry.py` (max 3 iterations, allowlisted read-only tools) and `src/agents/claim_verifier.py` (rejects ungrounded numbers, dates, currencies, or invented evidence IDs) with deterministic fallback.
-* **Observability, Async Jobs & Power BI:** `src/observability/logger.py` (JSON logs, correlation IDs, redaction, `dbo.application_events`), `src/jobs/investigation_jobs.py` (`POST /investigations/jobs`, `GET /investigations/jobs/{job_id}`), and `powerbi/` SQL views + DAX measures (`07_schema_p1_observability_and_jobs.sql`).
+* **Observability & Async Jobs:** `src/observability/logger.py` (JSON logs, correlation IDs, redaction, `dbo.application_events`) and `src/jobs/investigation_jobs.py` (`POST /v1/investigations/jobs`, `GET /v1/investigations/jobs/{job_id}`).
 * **Multi-Tenant Auth & RLS (v1.3):** Argon2 password hashing, short-lived JWT access tokens, SHA-256 hashed rotating refresh tokens with replay detection, role-based access (`admin`, `analyst`, `viewer`), dedicated `db_auth_service` database role, and SQL Server Row-Level Security (`security.TenantIsolationPolicy` on all 13 tenant-owned tables via `SESSION_CONTEXT('org_id')`, with no `SESSION_CONTEXT` admin bypass).
 * **Single-Shot Grounded Narrative:** `src/agents/narrative_agent.py` (optional Groq/OpenAI-compatible endpoint, no autonomous tool calling) sanitizes untrusted DB text and falls back to deterministic text if any ungrounded number, date, or ISO-4217 currency appears.
 
@@ -108,13 +108,31 @@ docker compose --profile mssql up --build
 
 * **Unit, API, Security & Generator Tests (runs in CI without SQL Server):**
   ```bash
-  pytest tests/test_guards_and_report.py tests/test_point_in_time_and_currency.py tests/test_auth_and_security.py tests/test_evaluation_v2.py tests/test_tool_loop_and_claims.py tests/test_observability_and_jobs.py tests/test_drift_monitoring.py -v
+  pytest tests/test_guards_and_report.py tests/test_point_in_time_and_currency.py tests/test_auth_and_security.py tests/test_evaluation_v2.py tests/test_tool_loop_and_claims.py tests/test_observability_and_jobs.py tests/test_drift_monitoring.py tests/test_p2_api_hardening.py -v
   ```
 * **Live DB Security Test:** `test_live_db_agent_readonly_cannot_read_evaluation` runs automatically when `MSSQL_AGENT_PASSWORD` is configured.
 * **Real SQL Server Integration Tests (disposable `RevenueIntelligenceDB_Test`, also runs in GitHub Actions `mssql-integration-tests` job):**
   ```powershell
   $env:RUN_MSSQL_INTEGRATION_TESTS="1"; pytest tests/test_mssql_integration.py -v
   ```
+
+---
+
+## API Versioning, Rate Limiting, Idempotency & Retries (P2)
+
+* **API Versioning (`/v1`):** All public routes are served under `/v1/...` (e.g., `/v1/health`, `/v1/auth/login`, `/v1/investigate`, `/v1/investigations/jobs`, `/v1/alerts`, `/v1/ml/anomalies`). Legacy unversioned paths are kept temporarily as OpenAPI-deprecated aliases and should be retired in the next major release.
+* **Rate Limiting:** Sliding-window limits protect `auth` (IP-scoped, fail-closed), `expensive` investigation/job endpoints (`org_id` + `user_id` scoped, fail-closed), and `read` endpoints (fail-open). Exceeding limits returns `429` with `Retry-After` and `X-RateLimit-*` headers. `X-Forwarded-For` is trusted only when the peer IP matches `TRUSTED_PROXY_IPS`. Default in-memory storage is single-process (not shared across multiple replicas).
+* **Idempotency Keys:** `POST /v1/investigate` and `POST /v1/investigations/jobs` accept an `Idempotency-Key` header backed by `dbo.api_idempotency_records` (`database/08_schema_p2_api_hardening.sql`), scoped by `(org_id, user_id, operation_key, idempotency_key_hash)` with SHA-256 request fingerprinting (`409` on payload mismatch or in-progress conflict). Auth/token endpoints are excluded from response caching.
+* **Safe Bounded Retries:** Transient SQL Server/connection errors (read-only queries and tracked async jobs) and LLM `RateLimitError`/timeouts use bounded exponential backoff with jitter (`src/utils/retry.py`). Validation, auth, guardrail, and deterministic business errors are never retried.
+
+Example idempotent investigation call:
+```bash
+curl -X POST http://localhost:8000/v1/investigate \
+  -H "Authorization: Bearer <ACCESS_TOKEN>" \
+  -H "Idempotency-Key: inv-acc1-2026-09-01" \
+  -H "Content-Type: application/json" \
+  -d '{"leak_type":"all","account_id":1,"billing_month_start":"2026-09-01"}'
+```
 
 ---
 

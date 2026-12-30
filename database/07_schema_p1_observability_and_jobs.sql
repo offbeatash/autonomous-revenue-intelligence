@@ -110,76 +110,11 @@ BEGIN TRY
         END;
     END;
 
-    EXEC sys.sp_executesql N'
-    CREATE OR ALTER VIEW dbo.vw_pbi_leakage_overview AS
-    SELECT
-        la.alert_id,
-        la.org_id,
-        la.account_id,
-        a.company_name,
-        a.segment,
-        la.billing_month_start,
-        la.leak_type,
-        la.detection_source,
-        la.model_version,
-        la.anomaly_score,
-        la.estimated_exposure,
-        la.currency_code,
-        la.status,
-        la.detected_at,
-        la.updated_at,
-        DATEDIFF(DAY, la.detected_at, SYSUTCDATETIME()) AS age_days
-    FROM dbo.leakage_alerts la
-    INNER JOIN dbo.accounts a ON a.account_id = la.account_id;
-    ';
-
-    EXEC sys.sp_executesql N'
-    CREATE OR ALTER VIEW dbo.vw_pbi_reconciliation_status AS
-    SELECT
-        a.org_id,
-        r.invoice_id,
-        r.invoice_number,
-        r.account_id,
-        r.company_name,
-        r.currency_code,
-        r.billing_period_start,
-        r.invoice_status,
-        r.invoiced_total,
-        r.total_paid,
-        r.total_refunded,
-        r.net_collected,
-        r.uncollected_balance,
-        r.reconciliation_status
-    FROM dbo.vw_payment_reconciliation r
-    INNER JOIN dbo.accounts a ON a.account_id = r.account_id;
-    ';
-
-    EXEC sys.sp_executesql N'
-    CREATE OR ALTER VIEW dbo.vw_pbi_model_monitoring AS
-    SELECT
-        m.score_id,
-        m.org_id,
-        m.account_id,
-        m.billing_month,
-        m.currency_code,
-        m.model_version,
-        m.feature_schema_version,
-        m.anomaly_score,
-        m.score_threshold,
-        m.is_ml_anomaly,
-        m.refund_to_billing_ratio,
-        m.scored_at
-    FROM dbo.ml_anomaly_scores m;
-    ';
-
     IF EXISTS (SELECT 1 FROM sys.database_principals WHERE name = 'agent_readonly')
     BEGIN
         GRANT SELECT ON OBJECT::dbo.application_events TO agent_readonly;
         GRANT SELECT ON OBJECT::dbo.investigation_jobs TO agent_readonly;
         GRANT SELECT ON OBJECT::dbo.ml_drift_reports TO agent_readonly;
-        GRANT SELECT ON OBJECT::dbo.vw_pbi_leakage_overview TO agent_readonly;
-        GRANT SELECT ON OBJECT::dbo.vw_pbi_reconciliation_status TO agent_readonly;
-        GRANT SELECT ON OBJECT::dbo.vw_pbi_model_monitoring TO agent_readonly;
     END;
 
     IF EXISTS (SELECT 1 FROM sys.database_principals WHERE name = 'alert_writer')
@@ -195,7 +130,7 @@ BEGIN TRY
         INSERT INTO dbo.schema_migrations (version, description)
         VALUES (
             '1.4',
-            'P1 observability (application_events), async investigation_jobs, ml_drift_reports, RLS extensions, and Power BI reporting views'
+            'P1 observability (application_events), async investigation_jobs, ml_drift_reports, and RLS extensions'
         );
     END;
 

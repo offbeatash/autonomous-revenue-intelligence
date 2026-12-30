@@ -3,7 +3,7 @@ import logging
 import os
 import threading
 import time
-from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 import pandas as pd
 from pydantic import BaseModel, Field, field_validator
@@ -21,6 +21,13 @@ from src.agents.sql_tools import (
     tenant_connection,
     verify_account_in_org,
 )
+from src.api.idempotency import (
+    begin_idempotent_operation,
+    complete_idempotent_operation,
+    compute_request_fingerprint,
+    fail_idempotent_operation,
+)
+from src.api.rate_limiter import enforce_rate_limit
 from src.auth.security import (
     AuthContext,
     add_organization_member,
@@ -51,10 +58,12 @@ from src.observability.logger import (
     new_correlation_id,
     request_id_var,
 )
+from src.utils.retry import is_retryable_db_error, is_retryable_llm_error
 
 configure_structured_logging()
 logger = logging.getLogger(__name__)
-app = FastAPI(title="Autonomous Revenue Intelligence API", version="1.4.0")
+app = FastAPI(title="Autonomous Revenue Intelligence API", version="1.5.0")
+v1_router = APIRouter()
 
 
 @app.middleware("http")
@@ -241,13 +250,14 @@ class AlertUpdateRequest(BaseModel):
     resolution_notes: str | None = Field(default=None, max_length=1000)
 
 
-@app.get("/health")
+@v1_router.get("/health")
 def health():
     return {"status": "ok"}
 
 
-@app.post("/auth/register", status_code=201)
-def auth_register(req: RegisterRequest):
+@v1_router.post("/auth/register", status_code=201)
+def auth_register(req: RegisterRequest, request: Request, response: Response):
+    enforce_rate_limit(request, response, category="auth")
     app_env = os.getenv("APP_ENV", "development").strip().lower()
     default_reg = "0" if app_env == "production" else "1"
     if os.getenv("ALLOW_PUBLIC_REGISTRATION", default_reg).strip() != "1":
@@ -274,8 +284,9 @@ def auth_register(req: RegisterRequest):
     }
 
 
-@app.post("/auth/login")
-def auth_login(req: LoginRequest):
+@v1_router.post("/auth/login")
+def auth_login(req: LoginRequest, request: Request, response: Response):
+    enforce_rate_limit(request, response, category="auth")
     ctx = authenticate_user(email=req.email, password=req.password, org_id=req.org_id)
     access_token = create_access_token(ctx)
     refresh_token = issue_refresh_token(ctx)
@@ -290,8 +301,9 @@ def auth_login(req: LoginRequest):
     }
 
 
-@app.post("/auth/refresh")
-def auth_refresh(req: RefreshRequest):
+@v1_router.post("/auth/refresh")
+def auth_refresh(req: RefreshRequest, request: Request, response: Response):
+    enforce_rate_limit(request, response, category="auth")
     ctx, new_refresh = rotate_refresh_token(req.refresh_token)
     access_token = create_access_token(ctx)
     return {
@@ -303,14 +315,15 @@ def auth_refresh(req: RefreshRequest):
     }
 
 
-@app.post("/auth/logout")
+@v1_router.post("/auth/logout")
 def auth_logout(req: RefreshRequest):
     revoke_refresh_token(req.refresh_token)
     return {"status": "revoked"}
 
 
-@app.get("/auth/me")
-def auth_me(ctx: AuthContext = Depends(get_current_context)):
+@v1_router.get("/auth/me")
+def auth_me(request: Request, response: Response, ctx: AuthContext = Depends(get_current_context)):
+    enforce_rate_limit(request, response, category="read", org_id=ctx.org_id, user_id=ctx.user_id)
     return {
         "user_id": ctx.user_id,
         "email": ctx.email,
@@ -320,7 +333,7 @@ def auth_me(ctx: AuthContext = Depends(get_current_context)):
     }
 
 
-@app.post("/orgs/members", status_code=201)
+@v1_router.post("/orgs/members", status_code=201)
 def create_org_member(
     req: AddMemberRequest,
     ctx: AuthContext = Depends(require_roles("admin")),
@@ -334,8 +347,13 @@ def create_org_member(
     )
 
 
-@app.get("/leaks/summary")
-def leaks_summary(ctx: AuthContext = Depends(require_roles("admin", "analyst", "viewer"))):
+@v1_router.get("/leaks/summary")
+def leaks_summary(
+    request: Request,
+    response: Response,
+    ctx: AuthContext = Depends(require_roles("admin", "analyst", "viewer")),
+):
+    enforce_rate_limit(request, response, category="read", org_id=ctx.org_id, user_id=ctx.user_id)
     allowed = get_authorized_account_ids(ctx)
     if allowed is not None and len(allowed) == 0:
         raise HTTPException(status_code=403, detail="No authorized accounts configured.")
@@ -346,12 +364,15 @@ def leaks_summary(ctx: AuthContext = Depends(require_roles("admin", "analyst", "
     )
 
 
-@app.get("/reconciliation")
+@v1_router.get("/reconciliation")
 def reconciliation_summary(
+    request: Request,
+    response: Response,
     only_discrepancies: bool = Query(default=True),
     limit: int = Query(default=50, ge=1, le=500),
     ctx: AuthContext = Depends(require_roles("admin", "analyst", "viewer")),
 ):
+    enforce_rate_limit(request, response, category="read", org_id=ctx.org_id, user_id=ctx.user_id)
     allowed = get_authorized_account_ids(ctx)
     if allowed is not None and len(allowed) == 0:
         raise HTTPException(status_code=403, detail="No authorized accounts configured.")
@@ -365,13 +386,16 @@ def reconciliation_summary(
     return {"count": len(rows), "items": rows}
 
 
-@app.get("/ml/anomalies")
+@v1_router.get("/ml/anomalies")
 def ml_anomalies(
+    request: Request,
+    response: Response,
     limit: int = Query(default=25, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     as_of_date: str | None = Query(default=None),
     ctx: AuthContext = Depends(require_roles("admin", "analyst", "viewer")),
 ):
+    enforce_rate_limit(request, response, category="read", org_id=ctx.org_id, user_id=ctx.user_id)
     allowed = get_authorized_account_ids(ctx)
     if allowed is not None and len(allowed) == 0:
         raise HTTPException(status_code=403, detail="No authorized accounts configured.")
@@ -418,12 +442,15 @@ def ml_anomalies(
     }
 
 
-@app.get("/alerts")
+@v1_router.get("/alerts")
 def list_alerts(
+    request: Request,
+    response: Response,
     status: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=500),
     ctx: AuthContext = Depends(require_roles("admin", "analyst", "viewer")),
 ):
+    enforce_rate_limit(request, response, category="read", org_id=ctx.org_id, user_id=ctx.user_id)
     if status and status not in VALID_ALERT_STATUSES:
         raise HTTPException(status_code=400, detail="Invalid alert status.")
     allowed = get_authorized_account_ids(ctx)
@@ -439,12 +466,15 @@ def list_alerts(
     return {"count": len(rows), "alerts": rows}
 
 
-@app.get("/alerts/{alert_id}/history")
+@v1_router.get("/alerts/{alert_id}/history")
 def get_alert_history(
     alert_id: int,
+    request: Request,
+    response: Response,
     limit: int = Query(default=50, ge=1, le=200),
     ctx: AuthContext = Depends(require_roles("admin", "analyst", "viewer")),
 ):
+    enforce_rate_limit(request, response, category="read", org_id=ctx.org_id, user_id=ctx.user_id)
     existing = fetch_alert_by_id(alert_id, org_id=ctx.org_id)
     if existing is None:
         raise HTTPException(status_code=404, detail="Alert not found.")
@@ -454,7 +484,7 @@ def get_alert_history(
     return {"alert_id": alert_id, "count": len(rows), "history": rows}
 
 
-@app.patch("/alerts/{alert_id}")
+@v1_router.patch("/alerts/{alert_id}")
 def update_alert(
     alert_id: int,
     req: AlertUpdateRequest,
@@ -547,29 +577,68 @@ def update_alert(
     }
 
 
-@app.post("/investigate")
+@v1_router.post("/investigate")
 def investigate(
     req: InvestigationRequest,
+    request: Request,
+    response: Response,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ctx: AuthContext = Depends(require_roles("admin", "analyst")),
 ):
+    enforce_rate_limit(request, response, category="expensive", org_id=ctx.org_id, user_id=ctx.user_id)
     if req.leak_type not in VALID_LEAK_TYPES:
         raise HTTPException(status_code=400, detail="Unsupported leak_type")
     _authorize_account_access(req.account_id, ctx)
 
-    report = build_deterministic_report(
-        leak_type=req.leak_type,
-        account_id=req.account_id,
-        billing_month_start=req.billing_month_start,
-        org_id=ctx.org_id if ctx.auth_method == "jwt" else None,
-    )
-    app_env = os.getenv("APP_ENV", "development").strip().lower()
-    must_persist = app_env == "production" or os.getenv("PERSIST_INVESTIGATION_AUDIT", "1").strip() == "1"
-    if must_persist:
-        # Mandatory audit persistence: never swallow failures and claim success
-        record_investigation_audit(
-            report,
-            investigated_by=_actor_label(ctx),
+    idem_key = (idempotency_key or "").strip() or None
+    op_key = "POST:/v1/investigate"
+    if idem_key:
+        fp = compute_request_fingerprint("POST", op_key, req.model_dump())
+        outcome = begin_idempotent_operation(
             org_id=ctx.org_id,
+            user_id=ctx.user_id,
+            operation_key=op_key,
+            raw_idempotency_key=idem_key,
+            request_fingerprint=fp,
+        )
+        if outcome.action == "replay":
+            return JSONResponse(status_code=outcome.status_code or 200, content=outcome.body)
+
+    try:
+        report = build_deterministic_report(
+            leak_type=req.leak_type,
+            account_id=req.account_id,
+            billing_month_start=req.billing_month_start,
+            org_id=ctx.org_id if ctx.auth_method == "jwt" else None,
+        )
+        app_env = os.getenv("APP_ENV", "development").strip().lower()
+        must_persist = app_env == "production" or os.getenv("PERSIST_INVESTIGATION_AUDIT", "1").strip() == "1"
+        if must_persist:
+            # Mandatory audit persistence: never swallow failures and claim success
+            record_investigation_audit(
+                report,
+                investigated_by=_actor_label(ctx),
+                org_id=ctx.org_id,
+            )
+    except Exception as exc:
+        if idem_key:
+            fail_idempotent_operation(
+                org_id=ctx.org_id,
+                user_id=ctx.user_id,
+                operation_key=op_key,
+                raw_idempotency_key=idem_key,
+                retryable=is_retryable_db_error(exc) or is_retryable_llm_error(exc),
+            )
+        raise
+
+    if idem_key:
+        complete_idempotent_operation(
+            org_id=ctx.org_id,
+            user_id=ctx.user_id,
+            operation_key=op_key,
+            raw_idempotency_key=idem_key,
+            status_code=200,
+            response_body=report,
         )
     return report
 
@@ -578,52 +647,105 @@ class AsyncInvestigationJobRequest(InvestigationRequest):
     idempotency_key: str | None = Field(default=None, max_length=150)
 
 
-@app.post("/investigations/jobs", status_code=202)
+@v1_router.post("/investigations/jobs", status_code=202)
 def create_async_investigation_job(
     req: AsyncInvestigationJobRequest,
     background_tasks: BackgroundTasks,
+    request: Request,
+    response: Response,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ctx: AuthContext = Depends(require_roles("admin", "analyst")),
 ):
+    enforce_rate_limit(request, response, category="expensive", org_id=ctx.org_id, user_id=ctx.user_id)
     if req.leak_type not in VALID_LEAK_TYPES:
         raise HTTPException(status_code=400, detail="Unsupported leak_type")
     _authorize_account_access(req.account_id, ctx)
 
-    job, created = create_investigation_job(
-        org_id=ctx.org_id,
-        account_id=req.account_id,
-        billing_month_start=req.billing_month_start,
-        leak_type=req.leak_type,
-        created_by=_actor_label(ctx),
-        idempotency_key=req.idempotency_key,
-        correlation_id=correlation_id_var.get(),
-    )
-    if created:
-        background_tasks.add_task(
-            execute_investigation_job,
-            job_id=job["job_id"],
+    header_idem = (idempotency_key or "").strip() or None
+    effective_idem = header_idem or req.idempotency_key
+    op_key = "POST:/v1/investigations/jobs"
+    if header_idem:
+        fp = compute_request_fingerprint(
+            "POST",
+            op_key,
+            {
+                "leak_type": req.leak_type,
+                "account_id": req.account_id,
+                "billing_month_start": req.billing_month_start,
+            },
+        )
+        outcome = begin_idempotent_operation(
+            org_id=ctx.org_id,
+            user_id=ctx.user_id,
+            operation_key=op_key,
+            raw_idempotency_key=header_idem,
+            request_fingerprint=fp,
+        )
+        if outcome.action == "replay":
+            return JSONResponse(status_code=outcome.status_code or 202, content=outcome.body)
+
+    try:
+        job, created = create_investigation_job(
             org_id=ctx.org_id,
             account_id=req.account_id,
             billing_month_start=req.billing_month_start,
             leak_type=req.leak_type,
             created_by=_actor_label(ctx),
-            correlation_id=job.get("correlation_id"),
+            idempotency_key=effective_idem,
+            correlation_id=correlation_id_var.get(),
+        )
+        if created:
+            background_tasks.add_task(
+                execute_investigation_job,
+                job_id=job["job_id"],
+                org_id=ctx.org_id,
+                account_id=req.account_id,
+                billing_month_start=req.billing_month_start,
+                leak_type=req.leak_type,
+                created_by=_actor_label(ctx),
+                correlation_id=job.get("correlation_id"),
+            )
+    except Exception as exc:
+        if header_idem:
+            fail_idempotent_operation(
+                org_id=ctx.org_id,
+                user_id=ctx.user_id,
+                operation_key=op_key,
+                raw_idempotency_key=header_idem,
+                retryable=is_retryable_db_error(exc),
+            )
+        raise
+
+    if header_idem:
+        complete_idempotent_operation(
+            org_id=ctx.org_id,
+            user_id=ctx.user_id,
+            operation_key=op_key,
+            raw_idempotency_key=header_idem,
+            status_code=202,
+            response_body=job,
         )
     return job
 
 
-@app.get("/investigations/jobs/{job_id}")
+@v1_router.get("/investigations/jobs/{job_id}")
 def get_async_investigation_job(
     job_id: str,
+    request: Request,
+    response: Response,
     ctx: AuthContext = Depends(require_roles("admin", "analyst", "viewer")),
 ):
+    enforce_rate_limit(request, response, category="read", org_id=ctx.org_id, user_id=ctx.user_id)
     job = get_investigation_job(job_id=job_id, org_id=ctx.org_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Investigation job not found.")
     return job
 
 
-@app.get("/investigate/account")
+@v1_router.get("/investigate/account")
 def investigate_account_get(
+    request: Request,
+    response: Response,
     leak_type: str = Query(...),
     account_id: int = Query(..., gt=0),
     billing_month_start: str = Query(...),
@@ -635,5 +757,12 @@ def investigate_account_get(
             account_id=account_id,
             billing_month_start=billing_month_start,
         ),
+        request=request,
+        response=response,
+        idempotency_key=None,
         ctx=ctx,
     )
+
+
+app.include_router(v1_router, prefix="/v1")
+app.include_router(v1_router, deprecated=True, tags=["legacy-deprecated"])

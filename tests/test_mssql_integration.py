@@ -827,15 +827,12 @@ def test_mssql_migration_06_rejects_mismatched_child_org_id_and_rolls_back(isola
         _exec_sql_script(conn, Path("database/06_schema_v1_3_auth_and_tenancy.sql"), TEST_DB_NAME)
 
 
-def test_mssql_migration_07_observability_jobs_rls_and_pbi_views(isolated_mssql_db):
+def test_mssql_migration_07_observability_jobs_and_rls(isolated_mssql_db):
     with isolated_mssql_db.connect() as conn:
         _exec_sql_script(conn, Path("database/07_schema_p1_observability_and_jobs.sql"), TEST_DB_NAME)
         _exec_sql_script(conn, Path("database/07_schema_p1_observability_and_jobs.sql"), TEST_DB_NAME)
 
         assert conn.execute(text("SELECT COUNT(*) FROM dbo.schema_migrations WHERE version = '1.4'")).scalar() == 1
-
-        for vw in ("dbo.vw_pbi_leakage_overview", "dbo.vw_pbi_reconciliation_status", "dbo.vw_pbi_model_monitoring"):
-            conn.execute(text(f"SELECT TOP (1) * FROM {vw}")).fetchall()
 
         org_a = conn.execute(text("SELECT TOP (1) org_id FROM dbo.organizations WHERE slug <> 'default-dev-org' ORDER BY org_id ASC")).scalar_one()
         org_b = conn.execute(text("SELECT TOP (1) org_id FROM dbo.organizations WHERE slug <> 'default-dev-org' ORDER BY org_id DESC")).scalar_one()
@@ -860,5 +857,39 @@ def test_mssql_migration_07_observability_jobs_rls_and_pbi_views(isolated_mssql_
             conn.execute(text("EXEC sys.sp_set_session_context @key = N'org_id', @value = :ob"), {"ob": org_b})
             assert conn.execute(text("SELECT COUNT(*) FROM dbo.investigation_jobs WHERE job_id = :jid"), {"jid": job["job_id"]}).scalar() == 0
             assert conn.execute(text("SELECT COUNT(*) FROM dbo.application_events WHERE org_id = :oa"), {"oa": org_a}).scalar() == 0
+        finally:
+            conn.execute(text("REVERT;"))
+
+
+def test_mssql_migration_08_p2_idempotency_and_rls(isolated_mssql_db):
+    with isolated_mssql_db.connect() as conn:
+        _exec_sql_script(conn, Path("database/08_schema_p2_api_hardening.sql"), TEST_DB_NAME)
+        _exec_sql_script(conn, Path("database/08_schema_p2_api_hardening.sql"), TEST_DB_NAME)
+        assert conn.execute(text("SELECT COUNT(*) FROM dbo.schema_migrations WHERE version = '1.5'")).scalar() == 1
+        assert conn.execute(text("SELECT COL_LENGTH('dbo.investigation_jobs', 'attempt_count')")).scalar() is not None
+
+        org_a = conn.execute(text("SELECT TOP (1) org_id FROM dbo.organizations WHERE slug <> 'default-dev-org' ORDER BY org_id ASC")).scalar_one()
+        org_b = conn.execute(text("SELECT TOP (1) org_id FROM dbo.organizations WHERE slug <> 'default-dev-org' ORDER BY org_id DESC")).scalar_one()
+        user_a = conn.execute(text("SELECT TOP (1) user_id FROM dbo.organization_memberships WHERE org_id = :oa"), {"oa": org_a}).scalar_one()
+
+        from src.api.idempotency import (
+            begin_idempotent_operation,
+            complete_idempotent_operation,
+            compute_request_fingerprint,
+        )
+
+        fp = compute_request_fingerprint("POST", "/v1/investigate", {"account_id": 1})
+        out = begin_idempotent_operation(org_a, user_a, "POST:/v1/investigate", "mssql-idem-1", fp, engine=isolated_mssql_db)
+        assert out.action == "proceed"
+        complete_idempotent_operation(org_a, user_a, "POST:/v1/investigate", "mssql-idem-1", 200, {"status": "ok"}, engine=isolated_mssql_db)
+
+        replay = begin_idempotent_operation(org_a, user_a, "POST:/v1/investigate", "mssql-idem-1", fp, engine=isolated_mssql_db)
+        assert replay.action == "replay"
+        assert replay.body == {"status": "ok"}
+
+        conn.execute(text("EXECUTE AS USER = 'test_agent_ro';"))
+        try:
+            conn.execute(text("EXEC sys.sp_set_session_context @key = N'org_id', @value = :ob"), {"ob": org_b})
+            assert conn.execute(text("SELECT COUNT(*) FROM dbo.api_idempotency_records WHERE org_id = :oa"), {"oa": org_a}).scalar() == 0
         finally:
             conn.execute(text("REVERT;"))

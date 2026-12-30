@@ -19,7 +19,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
       - name: Run unit, API, security, and generator tests
-        run: pytest tests/test_guards_and_report.py tests/test_point_in_time_and_currency.py tests/test_auth_and_security.py tests/test_evaluation_v2.py tests/test_tool_loop_and_claims.py tests/test_observability_and_jobs.py tests/test_drift_monitoring.py -v
+        run: pytest tests/test_guards_and_report.py tests/test_point_in_time_and_currency.py tests/test_auth_and_security.py tests/test_evaluation_v2.py tests/test_tool_loop_and_claims.py tests/test_observability_and_jobs.py tests/test_drift_monitoring.py tests/test_p2_api_hardening.py -v
 
   mssql-integration-tests:
     runs-on: ubuntu-latest

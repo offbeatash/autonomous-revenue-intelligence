@@ -14,6 +14,7 @@ from src.agents.investigator import build_deterministic_report, record_investiga
 from src.agents.narrative_agent import run_bounded_tool_loop
 from src.agents.sql_tools import tenant_connection
 from src.observability.logger import correlation_id_var, new_correlation_id, record_application_event
+from src.utils.retry import RetryPolicy, is_retryable_db_error, is_retryable_llm_error, run_with_retry
 
 logger = logging.getLogger(__name__)
 
@@ -107,60 +108,72 @@ def execute_investigation_job(
     """Execute deterministic investigation + optional bounded tool loop and persist result atomically."""
     tok = correlation_id_var.set(correlation_id or new_correlation_id())
     t0 = time.perf_counter()
+    policy = RetryPolicy.from_env("JOB_RETRY")
+    attempt_counter = {"n": 0}
     try:
-        with _conn_ctx(org_id=org_id, engine=engine, commit=True) as conn:
-            if engine is not None:
+        def _run_once() -> dict:
+            attempt_counter["n"] += 1
+            with _conn_ctx(org_id=org_id, engine=engine, commit=True) as conn:
+                if engine is not None:
+                    conn.execute(
+                        text("EXEC sys.sp_set_session_context @key = N'org_id', @value = :oid, @read_only = 0"),
+                        {"oid": int(org_id)},
+                    )
                 conn.execute(
-                    text("EXEC sys.sp_set_session_context @key = N'org_id', @value = :oid, @read_only = 0"),
-                    {"oid": int(org_id)},
+                    text(
+                        "UPDATE dbo.investigation_jobs SET status = 'running', started_at = SYSUTCDATETIME() WHERE job_id = :jid AND org_id = :oid"
+                    ),
+                    {"jid": job_id, "oid": int(org_id)},
                 )
-            conn.execute(
-                text(
-                    "UPDATE dbo.investigation_jobs SET status = 'running', started_at = SYSUTCDATETIME() WHERE job_id = :jid AND org_id = :oid"
-                ),
-                {"jid": job_id, "oid": int(org_id)},
-            )
 
-        report = build_deterministic_report(
-            leak_type=leak_type,
-            account_id=account_id,
-            billing_month_start=billing_month_start,
-            org_id=org_id,
+            report = build_deterministic_report(
+                leak_type=leak_type,
+                account_id=account_id,
+                billing_month_start=billing_month_start,
+                org_id=org_id,
+            )
+            tool_result = run_bounded_tool_loop(report, org_id=org_id)
+            report["tool_loop_summary"] = {
+                "used_tool_loop": tool_result["used_tool_loop"],
+                "ambiguity_reasons": tool_result["ambiguity_reasons"],
+                "claims": tool_result["claims"],
+                "rejected_claims": tool_result["rejected_claims"],
+                "reason": tool_result["reason"],
+            }
+            if not tool_result.get("fallback_used"):
+                report["executive_summary"] = tool_result["narrative"]
+
+            app_env = os.getenv("APP_ENV", "development").strip().lower()
+            if app_env == "production" or os.getenv("PERSIST_INVESTIGATION_AUDIT", "1").strip() == "1":
+                record_investigation_audit(report, investigated_by=created_by, org_id=org_id)
+
+            result_json = json.dumps(report, default=str)
+            with _conn_ctx(org_id=org_id, engine=engine, commit=True) as conn:
+                if engine is not None:
+                    conn.execute(
+                        text("EXEC sys.sp_set_session_context @key = N'org_id', @value = :oid, @read_only = 0"),
+                        {"oid": int(org_id)},
+                    )
+                conn.execute(
+                    text(
+                        """
+                        UPDATE dbo.investigation_jobs
+                        SET status = 'completed',
+                            result_json = :rjson,
+                            completed_at = SYSUTCDATETIME()
+                        WHERE job_id = :jid AND org_id = :oid
+                        """
+                    ),
+                    {"rjson": result_json, "jid": job_id, "oid": int(org_id)},
+                )
+            return report
+
+        report = run_with_retry(
+            "investigation_job",
+            _run_once,
+            is_retryable=lambda e: is_retryable_db_error(e) or is_retryable_llm_error(e),
+            policy=policy,
         )
-        tool_result = run_bounded_tool_loop(report, org_id=org_id)
-        report["tool_loop_summary"] = {
-            "used_tool_loop": tool_result["used_tool_loop"],
-            "ambiguity_reasons": tool_result["ambiguity_reasons"],
-            "claims": tool_result["claims"],
-            "rejected_claims": tool_result["rejected_claims"],
-            "reason": tool_result["reason"],
-        }
-        if not tool_result.get("fallback_used"):
-            report["executive_summary"] = tool_result["narrative"]
-
-        app_env = os.getenv("APP_ENV", "development").strip().lower()
-        if app_env == "production" or os.getenv("PERSIST_INVESTIGATION_AUDIT", "1").strip() == "1":
-            record_investigation_audit(report, investigated_by=created_by, org_id=org_id)
-
-        result_json = json.dumps(report, default=str)
-        with _conn_ctx(org_id=org_id, engine=engine, commit=True) as conn:
-            if engine is not None:
-                conn.execute(
-                    text("EXEC sys.sp_set_session_context @key = N'org_id', @value = :oid, @read_only = 0"),
-                    {"oid": int(org_id)},
-                )
-            conn.execute(
-                text(
-                    """
-                    UPDATE dbo.investigation_jobs
-                    SET status = 'completed',
-                        result_json = :rjson,
-                        completed_at = SYSUTCDATETIME()
-                    WHERE job_id = :jid AND org_id = :oid
-                    """
-                ),
-                {"rjson": result_json, "jid": job_id, "oid": int(org_id)},
-            )
 
         record_application_event(
             event_type="investigation_job_completed",
@@ -168,10 +181,10 @@ def execute_investigation_job(
             status="completed",
             org_id=org_id,
             duration_ms=(time.perf_counter() - t0) * 1000.0,
-            metadata={"job_id": job_id, "account_id": account_id},
+            metadata={"job_id": job_id, "account_id": account_id, "attempts": attempt_counter["n"]},
             engine=engine,
         )
-        return {"job_id": job_id, "status": "completed", "result": report}
+        return {"job_id": job_id, "status": "completed", "attempts": attempt_counter["n"], "result": report}
     except Exception as exc:
         err_msg = f"{type(exc).__name__}: {str(exc)[:800]}"
         try:

@@ -9,6 +9,8 @@ from typing import Any, Mapping
 
 from openai import OpenAI, RateLimitError
 
+from src.utils.retry import RetryPolicy, is_retryable_llm_error, run_with_retry
+
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
 
@@ -254,46 +256,45 @@ Return only the narrative text.
             api_key=api_key,
             base_url=GROQ_BASE_URL,
             timeout=20.0,
-            max_retries=1,
+            max_retries=0,
         )
 
-        response = None
+        def _call_llm():
+            return client.chat.completions.create(
+                model=model,
+                temperature=0.0,
+                max_tokens=512,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": system_prompt,
+                    },
+                    {
+                        "role": "user",
+                        "content": (
+                            "Summarize the following investigation report:\n"
+                            "<report_json>\n"
+                            f"{report_json}\n"
+                            "</report_json>"
+                        ),
+                    },
+                ],
+            )
 
-        for attempt in range(3):
-            try:
-                response = client.chat.completions.create(
-                    model=model,
-                    temperature=0.0,
-                    max_tokens=512,
-                    messages=[
-                        {
-                            "role": "system",
-                            "content": system_prompt,
-                        },
-                        {
-                            "role": "user",
-                            "content": (
-                                "Summarize the following investigation report:\n"
-                                "<report_json>\n"
-                                f"{report_json}\n"
-                                "</report_json>"
-                            ),
-                        },
-                    ],
-                )
-
-                break
-
-            except RateLimitError:
-                if attempt == 2:
-                    return {
-                        "narrative": fallback,
-                        "grounded": True,
-                        "fallback_used": True,
-                        "reason": "rate_limited",
-                    }
-
-                time.sleep(2.0 * (attempt + 1))
+        try:
+            response = run_with_retry(
+                "narrative_llm",
+                _call_llm,
+                is_retryable=is_retryable_llm_error,
+                policy=RetryPolicy.from_env("LLM_RETRY"),
+            )
+        except RateLimitError:
+            return {
+                "narrative": fallback,
+                "grounded": True,
+                "fallback_used": True,
+                "reason": "rate_limited",
+            }
 
         if response is None:
             return {
@@ -431,7 +432,7 @@ def run_bounded_tool_loop(
         }
 
     registry = InvestigationToolRegistry()
-    llm_client = client or OpenAI(api_key=api_key, base_url=GROQ_BASE_URL, timeout=20.0, max_retries=1)
+    llm_client = client or OpenAI(api_key=api_key, base_url=GROQ_BASE_URL, timeout=20.0, max_retries=0)
     model = os.getenv("GROQ_MODEL", DEFAULT_GROQ_MODEL).strip() or DEFAULT_GROQ_MODEL
     authorized_aid = int(report.get("account_id") or 0)
     seen_calls: set[tuple[str, str]] = set()
@@ -457,11 +458,16 @@ def run_bounded_tool_loop(
 
     for step in range(1, max(1, int(max_iterations)) + 1):
         try:
-            resp = llm_client.chat.completions.create(
-                model=model,
-                temperature=0.0,
-                max_tokens=512,
-                messages=messages,
+            resp = run_with_retry(
+                "tool_loop_llm",
+                lambda: llm_client.chat.completions.create(
+                    model=model,
+                    temperature=0.0,
+                    max_tokens=512,
+                    messages=messages,
+                ),
+                is_retryable=is_retryable_llm_error,
+                policy=RetryPolicy.from_env("LLM_RETRY"),
             )
             raw_content = (resp.choices[0].message.content or "").strip()
             parsed = json.loads(raw_content)

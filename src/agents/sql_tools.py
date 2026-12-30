@@ -12,6 +12,8 @@ from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import OperationalError, TimeoutError as SATimeoutError
 
+from src.utils.retry import is_retryable_db_error, run_with_retry
+
 load_dotenv()
 
 logger = logging.getLogger(__name__)
@@ -187,7 +189,8 @@ def _execute_parameterized_select(
         final_sql = f"SELECT TOP ({limit}) * FROM ({cleaned}) AS safe_subquery{order_clause}"
 
     t0 = time.perf_counter()
-    try:
+
+    def _run_select() -> pd.DataFrame:
         with tenant_connection(role=role, org_id=org_id, is_system_admin=is_system_admin) as conn:
             if is_cte:
                 res = conn.execute(
@@ -196,13 +199,15 @@ def _execute_parameterized_select(
                 )
                 cols = list(res.keys())
                 rows = res.fetchmany(limit)
-                df = pd.DataFrame(rows, columns=cols)
-            else:
-                df = pd.read_sql(
-                    text(final_sql).execution_options(query_timeout=int(timeout_sec)),
-                    conn,
-                    params=params or {},
-                )
+                return pd.DataFrame(rows, columns=cols)
+            return pd.read_sql(
+                text(final_sql).execution_options(query_timeout=int(timeout_sec)),
+                conn,
+                params=params or {},
+            )
+
+    try:
+        df = run_with_retry("sql_select", _run_select, is_retryable=is_retryable_db_error)
     except (SATimeoutError, OperationalError) as exc:
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         logger.warning(
